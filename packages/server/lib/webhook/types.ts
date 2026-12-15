@@ -1,5 +1,11 @@
 import type { InternalNango } from './internal-nango.js';
+import type { HttpRequest } from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
+
+export type WebhookRequest = HttpRequest & {
+    rawHeaders: Record<string, string>;
+    rawBody: string;
+};
 
 export type WebhookHandler<T = any> = (
     internalNango: InternalNango,
@@ -27,7 +33,31 @@ export interface WebhookResponseNoContent {
     statusCode: 204;
 }
 
-export type WebhookResponse = WebhookResponseOnly | WebhookResponseWithConnectionIds | WebhookResponseWithForward | WebhookResponseNoContent;
+/** Answers the provider, e.g. a subscription validation handshake, without forwarding the request. */
+export interface WebhookResponseNoForward extends WebhookResponseOnly {
+    noForward: true;
+}
+
+export interface WebhookForwardGroup {
+    connectionIds: string[];
+    payload: unknown;
+}
+
+/**
+ * One forward per group, for batches that mix connections: each connection only receives its own events.
+ * A group without connection ids is forwarded without a `connectionId`.
+ */
+export interface WebhookResponseWithForwardGroups extends WebhookResponseWithConnectionIds {
+    forwardGroups: WebhookForwardGroup[];
+}
+
+export type WebhookResponse =
+    | WebhookResponseOnly
+    | WebhookResponseWithConnectionIds
+    | WebhookResponseWithForward
+    | WebhookResponseNoContent
+    | WebhookResponseNoForward
+    | WebhookResponseWithForwardGroups;
 
 export type WebhookHandlersMap = Record<string, WebhookHandler>;
 
@@ -355,6 +385,11 @@ interface CRMMatches {
     error: string | null;
 }
 
+export interface GongWebhookPayload {
+    callData: Record<string, any>;
+    isTest: boolean;
+}
+
 export interface FolkWebhookPayload {
     id: string;
     type: string;
@@ -384,6 +419,90 @@ export interface FathomWebhookResponse {
     crm_matches?: CRMMatches;
 }
 
+/** https://learn.microsoft.com/en-us/graph/api/resources/changenotification */
+export interface MicrosoftGraphNotification {
+    id?: string;
+    subscriptionId?: string;
+    subscriptionExpirationDateTime?: string;
+    clientState?: string | null;
+    changeType?: 'created' | 'updated' | 'deleted' | (string & {});
+    lifecycleEvent?: 'reauthorizationRequired' | 'subscriptionRemoved' | 'missed' | (string & {});
+    resource?: string;
+    tenantId?: string;
+    resourceData?: {
+        id?: string;
+        '@odata.type'?: string;
+        '@odata.id'?: string;
+        organizationId?: string;
+    };
+}
+
+export interface MicrosoftGraphNotificationPayload {
+    value?: MicrosoftGraphNotification[];
+}
+
+/** https://developer.okta.com/docs/concepts/event-hooks/#sample-event-delivery-payload */
+export interface OktaEventHookPayload {
+    eventType: 'com.okta.event_hook' | (string & {});
+    eventTypeVersion?: string;
+    cloudEventsVersion?: string;
+    /** `https://{oktaDomain}/api/v1/eventHooks/{eventHookId}` */
+    source: string;
+    eventId?: string;
+    eventTime?: string;
+    contentType?: string;
+    data?: {
+        events?: OktaLogEvent[];
+    };
+}
+
+export interface OktaLogEvent {
+    uuid: string;
+    published: string;
+    eventType: string;
+    displayMessage?: string;
+    severity?: string;
+    actor?: { id: string; type: string; alternateId?: string; displayName?: string };
+    target?: { id: string; type: string; alternateId?: string; displayName?: string }[];
+    [key: string]: unknown;
+}
+
+/**
+ * Event-based webhooks carry `type` and `data`. Field-based (global) webhooks carry `employees` instead.
+ * https://documentation.bamboohr.com/docs/event-based-webhooks
+ */
+export interface BambooHrWebhookPayload {
+    type?:
+        | 'employee.created'
+        | 'employee.updated'
+        | 'employee.deleted'
+        | 'company.updated'
+        | 'company.deleted'
+        | 'company-integrations.updated'
+        | (string & {});
+    timestamp?: string;
+    data?: {
+        companyId?: string;
+        employeeId?: string;
+        changedFields?: string[];
+    };
+    employees?: {
+        id: string;
+        action: 'Created' | 'Updated' | 'Deleted' | (string & {});
+        timestamp?: string;
+        changedFields?: string[];
+        fields?: Record<string, unknown>;
+    }[];
+}
+
+export interface LayloWebhookPayload {
+    type: 'rsvp' | 'opt_out' | (string & {});
+    email?: string;
+    phoneNumber?: string;
+    productId?: string;
+    creatorId?: string;
+}
+
 export interface JobberWebhookPayload {
     data: {
         webHookEvent: {
@@ -394,4 +513,108 @@ export interface JobberWebhookPayload {
             occurredAt: string;
         };
     };
+}
+
+export interface GranolaWebhookPayload {
+    event_id: string;
+    event_type: 'note.generated' | 'note.edited' | 'note.access_granted';
+    note_id: string;
+    occurred_at: string;
+    data?: {
+        changed_fields: string[];
+    };
+}
+
+export interface ZoomWebhookPayload {
+    event: string;
+    event_ts: number;
+    payload: {
+        account_id?: string;
+        // Only present on the `endpoint.url_validation` handshake.
+        plainToken?: string;
+        object?: Record<string, any>;
+    };
+}
+
+export interface CommandAlkonWebhookEvent {
+    entityRef?: string;
+    itemRef?: string;
+    itemTypeId?: string;
+    changeType?: string;
+    timestamp?: string;
+    detail?: Record<string, unknown>;
+    metaData?: Record<string, unknown>;
+    payload?: Record<string, unknown>;
+}
+
+// https://developers.docusign.com/platform/webhooks/connect/json-sim-event-model
+export interface DocusignWebhookEvent {
+    event?: string;
+    apiVersion?: string;
+    uri?: string;
+    retryCount?: number;
+    configurationId?: number;
+    generatedDateTime?: string;
+    data?: {
+        accountId?: string;
+        userId?: string;
+        envelopeId?: string;
+        recipientId?: string;
+        envelopeSummary?: Record<string, unknown>;
+    };
+}
+
+export interface ZohoCrmWebhookPayload {
+    server_time?: number;
+    query_params?: Record<string, string>;
+    module?: string;
+    resource_uri?: string;
+    ids?: string[];
+    affected_fields?: unknown[];
+    affected_values?: { record_id: string; values: Record<string, unknown> }[];
+    operation?: string;
+    channel_id?: string;
+    token?: string;
+}
+
+/** https://docs.incident.io/api-reference/webhooks */
+export interface IncidentIoWebhookPayload {
+    event_type: string;
+    [key: string]: unknown;
+}
+
+/** https://clerk.com/docs/webhooks/overview */
+export interface ClerkWebhookPayload {
+    type: string;
+    object: 'event';
+    data: Record<string, unknown>;
+    timestamp: number;
+    instance_id: string;
+}
+
+/** https://resend.com/docs/dashboard/webhooks/introduction */
+export interface ResendWebhookPayload {
+    type: string;
+    created_at: string;
+    data: Record<string, unknown>;
+}
+
+/** https://platform.openai.com/docs/guides/webhooks */
+export interface OpenAIWebhookPayload {
+    id: string;
+    object: 'event';
+    type: string;
+    created_at: number;
+    data: Record<string, unknown>;
+}
+
+/**
+ * The body of a PostHog webhook destination is a template the user can edit. The default one sends the
+ * captured event, whose name is `event.event`, for example `$pageview`.
+ * https://posthog.com/docs/data-pipelines/destinations/webhook
+ */
+export interface PostHogWebhookPayload {
+    event?: { uuid?: string; event?: string; distinct_id?: string; properties?: Record<string, unknown>; timestamp?: string; url?: string };
+    person?: Record<string, unknown>;
+    [key: string]: unknown;
 }

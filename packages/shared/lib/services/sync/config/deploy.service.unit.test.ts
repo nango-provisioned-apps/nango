@@ -2,10 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import db from '@nangohq/database';
 import { logContextGetter } from '@nangohq/logs';
+import { metrics } from '@nangohq/utils';
 
 import { Orchestrator } from '../../../clients/orchestrator.js';
 import { getTestTeam } from '../../../seeders/account.seeder.js';
 import { getTestEnvironment } from '../../../seeders/environment.seeder.js';
+import { NangoError } from '../../../utils/error.js';
 import accountService from '../../account.service.js';
 import configService from '../../config.service.js';
 import remoteFileService from '../../file/remote.service.js';
@@ -22,6 +24,7 @@ const orchestratorClientNoop: OrchestratorClientInterface = {
     recurring: () => Promise.resolve({}) as any,
     executeAction: () => Promise.resolve({}) as any,
     executeActionAsync: () => Promise.resolve({}) as any,
+    executeFunction: () => Promise.resolve({}) as any,
     executeWebhook: () => Promise.resolve({}) as any,
     executeOnEvent: () => Promise.resolve({}) as any,
     executeSync: () => Promise.resolve({}) as any,
@@ -30,6 +33,7 @@ const orchestratorClientNoop: OrchestratorClientInterface = {
     unpauseSync: () => Promise.resolve({}) as any,
     deleteSync: () => Promise.resolve({}) as any,
     deleteSyncs: () => Promise.resolve({}) as any,
+    deleteSchedules: () => Promise.resolve({}) as any,
     updateSyncFrequency: () => Promise.resolve({}) as any,
     searchSchedules: () => Promise.resolve({}) as any,
     getOutput: () => Promise.resolve({}) as any
@@ -153,11 +157,11 @@ async function deployTestFlow(flow: CleanedIncomingFlowConfig) {
         account: getTestTeam(),
         environment: getTestEnvironment(),
         flows: [flow],
-        nangoYamlBody: '',
         logContextGetter,
         orchestrator: mockOrchestrator,
         sdkVersion: '0.0.0',
-        source: 'repo'
+        source: 'repo',
+        scope: { kind: 'environment' }
     });
 }
 
@@ -179,13 +183,13 @@ describe('Sync config create', () => {
             account,
             environment,
             flows: syncs,
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             debug,
             sdkVersion: '0.0.0-yaml',
             onEventScriptsByProvider: [],
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'none' }
         });
 
         expect(emptyConfig).not.toBe([]);
@@ -218,13 +222,13 @@ describe('Sync config create', () => {
             account,
             environment,
             flows: syncs,
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             debug,
             sdkVersion: '0.0.0-yaml',
             onEventScriptsByProvider: [],
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
         expect(error?.message).toBe(
             `There is no Provider Configuration matching this key. Please make sure this value exists in the Nango dashboard {
@@ -292,18 +296,94 @@ describe('Sync config create', () => {
             account,
             environment,
             flows: syncs,
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             debug,
             sdkVersion: '0.0.0-yaml',
             onEventScriptsByProvider: [],
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(false);
         expect(error?.type).toBe('file_upload_error');
         expect(mockFailed).toHaveBeenCalledOnce();
+    });
+
+    it('always sends providerConfigKey on the security scan metric when a deploy script is rejected', async () => {
+        const syncs: CleanedIncomingFlowConfig[] = [
+            {
+                syncName: 'test-sync',
+                type: 'sync',
+                providerConfigKey: 'google',
+                fileBody: { js: 'module.exports = () => Error.constructor("return this.process")().env;', ts: 'integrations.ts' },
+                models: ['Model_1'],
+                runs: 'every 6h',
+                version: '1',
+                track_deletes: false,
+                endpoints: []
+            }
+        ];
+
+        vi.spyOn(logContextGetter, 'create').mockResolvedValue({
+            failed: vi.fn().mockResolvedValue(undefined),
+            success: vi.fn().mockResolvedValue(undefined),
+            error: vi.fn().mockResolvedValue(undefined),
+            info: vi.fn().mockResolvedValue(undefined),
+            debug: vi.fn().mockResolvedValue(undefined),
+            enrichOperation: vi.fn().mockResolvedValue(undefined)
+        } as any);
+        vi.spyOn(configService, 'listProviderConfigs').mockResolvedValue([
+            {
+                id: 1,
+                unique_key: 'google',
+                display_name: null,
+                provider: 'google',
+                oauth_client_id: '123',
+                oauth_client_secret: '123',
+                post_connection_scripts: null,
+                environment_id: 1,
+                created_at: new Date(),
+                updated_at: new Date(),
+                missing_fields: [],
+                forward_webhooks: true,
+                shared_credentials_id: null
+            }
+        ] as any);
+        vi.spyOn(SyncConfigService, 'getSyncAndActionConfigByParams').mockResolvedValue(null);
+        vi.spyOn(SyncService, 'getSyncsByProviderConfigKey').mockResolvedValue([]);
+        vi.spyOn(db.knex, 'from').mockReturnValue({
+            where: vi.fn().mockReturnValue({
+                select: vi.fn().mockReturnValue({
+                    orderBy: vi.fn().mockResolvedValue([])
+                })
+            })
+        } as any);
+        const increment = vi.spyOn(metrics, 'increment').mockImplementation(() => undefined);
+
+        const { success, error } = await DeployConfigService.deploy({
+            account,
+            environment,
+            flows: syncs,
+            logContextGetter,
+            orchestrator: mockOrchestrator,
+            debug,
+            sdkVersion: '0.0.0-yaml',
+            onEventScriptsByProvider: [],
+            source: 'repo',
+            scope: { kind: 'environment' }
+        });
+
+        expect(success).toBe(false);
+        expect(error?.type).toBe('deploy_script_security_rejected');
+        const call = increment.mock.calls.find(([name]) => name === metrics.Types.DEPLOY_SECURITY_SCAN);
+        // Under the default policy, only the wrapped providerConfigKey survives.
+        expect(metrics.applyDimensionPolicy(call?.[2])).toEqual({
+            result: 'rejected',
+            rule: 'constructor_string_call',
+            syncName: 'test-sync',
+            providerConfigKey: 'google'
+        });
     });
 
     it('uploads files for a new function when checkIfChanged returns false (orphaned S3 file from failed first deploy)', async () => {
@@ -368,13 +448,13 @@ describe('Sync config create', () => {
             account,
             environment,
             flows: syncs,
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             debug,
             sdkVersion: '0.0.0-zero',
             onEventScriptsByProvider: [],
-            source: 'standalone'
+            source: 'standalone',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(true);
@@ -528,20 +608,24 @@ describe('Sync config create', () => {
         } as any);
         vi.spyOn(db.knex, 'transaction').mockRejectedValue(new Error());
 
-        await expect(
-            DeployConfigService.deploy({
-                environment,
-                account,
-                flows: syncs,
-                nangoYamlBody: '',
-                logContextGetter,
-                orchestrator: mockOrchestrator,
-                debug,
-                sdkVersion: '0.0.0-yaml',
-                onEventScriptsByProvider: [],
-                source: 'repo'
-            })
-        ).rejects.toThrowError('Error creating sync config from a deploy. Please contact support with the sync name and connection details');
+        const { success, error } = await DeployConfigService.deploy({
+            environment,
+            account,
+            flows: syncs,
+            logContextGetter,
+            orchestrator: mockOrchestrator,
+            debug,
+            sdkVersion: '0.0.0-yaml',
+            onEventScriptsByProvider: [],
+            source: 'repo',
+            scope: { kind: 'environment' }
+        });
+
+        expect(success).toBe(false);
+        expect(error).toMatchObject({
+            type: 'error_creating_sync_config',
+            message: 'Error creating sync config from a deploy. Please contact support with the sync name and connection details'
+        });
     });
 });
 
@@ -617,11 +701,11 @@ describe('Sync config models_json_schema handling', () => {
             account,
             environment,
             flows: [{ ...baseFlow, models_json_schema: flowJsonSchema }],
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0-yaml',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(true);
@@ -646,11 +730,11 @@ describe('Sync config models_json_schema handling', () => {
             environment,
             flows: [baseFlow], // models: ['Model_1'], no models_json_schema
             aggregatedJsonSchema,
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0-yaml',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(true);
@@ -678,11 +762,11 @@ describe('Sync config models_json_schema handling', () => {
             environment,
             flows: [baseFlow], // models: ['Model_1'], not present in aggregatedJsonSchema
             aggregatedJsonSchema,
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0-yaml',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(false);
@@ -697,11 +781,11 @@ describe('Sync config models_json_schema handling', () => {
             account,
             environment,
             flows: [baseFlow], // no models_json_schema, no aggregatedJsonSchema
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0-yaml',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(true);
@@ -831,6 +915,108 @@ describe('Deploy file upload and version resolution', () => {
                 expect(capturedSyncConfigs[0]?.['version']).toBe(expectedVersion);
             }
         );
+
+        it('returns a clean error instead of throwing when the previous version cannot be auto-incremented', async () => {
+            const { uploadSpy } = setupDeployTestMocks({ previousVersion: 'f4a9c21', jsChanged: false });
+            const { success, error } = await deployTestFlow({ ...deployBaseFlow, version: '' });
+            expect(success).toBe(false);
+            expect(error).toMatchObject({ type: 'invalid_previous_sync_version' });
+            expect(uploadSpy).not.toHaveBeenCalled();
+        });
+
+        it('surfaces the specific error from onEventScriptService.update instead of collapsing it into the generic error_creating_sync_config', async () => {
+            setupDeployTestMocks({ jsChanged: false });
+            vi.spyOn(onEventScriptService, 'update').mockRejectedValue(
+                new NangoError('invalid_previous_sync_version', { syncName: 'post-connection', previousVersion: 'f4a9c21' })
+            );
+
+            const { success, error } = await DeployConfigService.deploy({
+                account: getTestTeam(),
+                environment: getTestEnvironment(),
+                flows: [deployBaseFlow],
+                logContextGetter,
+                orchestrator: mockOrchestrator,
+                sdkVersion: '0.0.0',
+                onEventScriptsByProvider: [{ providerConfigKey: 'google', scripts: [] }],
+                source: 'repo',
+                scope: { kind: 'environment' }
+            });
+
+            expect(success).toBe(false);
+            expect(error).toMatchObject({ type: 'invalid_previous_sync_version' });
+            expect(error?.message).toContain('post-connection');
+        });
+    });
+
+    describe('without syncs or actions', () => {
+        it('updates on-event scripts in the deploy scope', async () => {
+            setupDeployTestMocks({ jsChanged: false });
+            const onEventScriptsByProvider = [
+                {
+                    providerConfigKey: 'google',
+                    scripts: [{ name: 'post-connection', event: 'post-connection-creation' as const, fileBody: { js: 'js', ts: 'ts' } }]
+                }
+            ];
+
+            const { success } = await DeployConfigService.deploy({
+                account: getTestTeam(),
+                environment: getTestEnvironment(),
+                flows: [],
+                logContextGetter,
+                orchestrator: mockOrchestrator,
+                sdkVersion: '0.0.0',
+                onEventScriptsByProvider,
+                source: 'repo',
+                scope: { kind: 'integration', integrationId: 'google' }
+            });
+
+            expect(success).toBe(true);
+            expect(onEventScriptService.update).toHaveBeenCalledWith(
+                expect.anything(),
+                expect.objectContaining({ onEventScriptsByProvider, scope: { kind: 'integration', integrationId: 'google' } })
+            );
+        });
+
+        it('removes on-event scripts of an empty package when a scope is given', async () => {
+            setupDeployTestMocks({ jsChanged: false });
+
+            const { success } = await DeployConfigService.deploy({
+                account: getTestTeam(),
+                environment: getTestEnvironment(),
+                flows: [],
+                logContextGetter,
+                orchestrator: mockOrchestrator,
+                sdkVersion: '0.0.0',
+                onEventScriptsByProvider: [],
+                source: 'repo',
+                scope: { kind: 'environment' }
+            });
+
+            expect(success).toBe(true);
+            expect(onEventScriptService.update).toHaveBeenCalledWith(
+                expect.anything(),
+                expect.objectContaining({ onEventScriptsByProvider: [], scope: { kind: 'environment' } })
+            );
+        });
+
+        it('does not touch on-event scripts of an empty package without a scope', async () => {
+            setupDeployTestMocks({ jsChanged: false });
+
+            const { success } = await DeployConfigService.deploy({
+                account: getTestTeam(),
+                environment: getTestEnvironment(),
+                flows: [],
+                logContextGetter,
+                orchestrator: mockOrchestrator,
+                sdkVersion: '0.0.0',
+                onEventScriptsByProvider: [],
+                source: 'repo',
+                scope: { kind: 'none' }
+            });
+
+            expect(success).toBe(true);
+            expect(onEventScriptService.update).not.toHaveBeenCalled();
+        });
     });
 });
 
@@ -936,11 +1122,11 @@ describe('Deploy transaction - queued deploys mark previous config inactive', ()
             account,
             environment,
             flows: [flow],
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(whereInSpy).toHaveBeenCalledWith('id', [99]);
@@ -961,11 +1147,11 @@ describe('Deploy transaction - queued deploys mark previous config inactive', ()
             account,
             environment,
             flows: [flow],
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(whereInSpy).not.toHaveBeenCalled();
@@ -987,11 +1173,11 @@ describe('Deploy transaction - queued deploys mark previous config inactive', ()
             account,
             environment,
             flows: [flow],
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(success).toBe(true);
@@ -1014,11 +1200,11 @@ describe('Deploy transaction - queued deploys mark previous config inactive', ()
             account,
             environment,
             flows: [flow],
-            nangoYamlBody: '',
             logContextGetter,
             orchestrator: mockOrchestrator,
             sdkVersion: '0.0.0',
-            source: 'repo'
+            source: 'repo',
+            scope: { kind: 'environment' }
         });
 
         expect(capturedInserts[0].enabled).toBe(true);

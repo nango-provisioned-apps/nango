@@ -33,6 +33,14 @@ export class AuthCredentialsError extends NangoInternalError {
     }
 }
 
+export class ConnectionCreationCappedError extends NangoInternalError {
+    constructor() {
+        super('resource_capped');
+        this.status = 400;
+        this.message = 'Reached maximum number of allowed connections. Upgrade your plan to get rid of connection limits.';
+    }
+}
+
 export class NangoError extends NangoInternalError {
     public additional_properties?: Record<string, JsonValue> | undefined = undefined;
     public override readonly message: string;
@@ -73,6 +81,11 @@ export class NangoError extends NangoInternalError {
                 this.message = 'Authentication failed. The provided secret key is not a UUID v4.';
                 break;
 
+            case 'plan_not_found':
+                this.status = 500;
+                this.message = 'No plan was found for this account. Please contact support.';
+                break;
+
             case 'invalid_connect_session_token_format':
                 this.status = 401;
                 this.message = 'Authentication failed. The provided connect session token is not following correct format: nango_connect_session_RANDOM)';
@@ -91,6 +104,33 @@ export class NangoError extends NangoInternalError {
             case 'unknown_connect_session_token':
                 this.status = 401;
                 this.message = 'Authentication failed. The provided connect session token does not match any account.';
+                break;
+
+            case 'connect_session_browser_mismatch':
+                this.status = 401;
+                this.message =
+                    'Authentication failed. This connect session is bound to the browser it was issued to; start the authorization flow from the browser that received the session.';
+                break;
+
+            case 'connect_session_browser_binding_unavailable':
+                this.status = 500;
+                this.message =
+                    'Connect session browser binding is enabled but no signing key is configured. Set NANGO_CONNECT_SESSION_BINDING_SECRET or NANGO_ENCRYPTION_KEY.';
+                break;
+
+            case 'invalid_agent_session_token_format':
+                this.status = 401;
+                this.message = 'Authentication failed. The provided agent session token is not following correct format: nango_agent_session_RANDOM';
+                break;
+
+            case 'unknown_agent_session_token':
+                this.status = 401;
+                this.message = 'Authentication failed. The provided agent session token does not match any account.';
+                break;
+
+            case 'agent_session_ended':
+                this.status = 401;
+                this.message = 'Authentication failed. The agent session has ended or expired. Create a new session to continue.';
                 break;
 
             case 'only_nango_cloud':
@@ -238,6 +278,11 @@ export class NangoError extends NangoInternalError {
                 this.message = `Token URL is missing or invalid.`;
                 break;
 
+            case 'provider_host_not_allowed':
+                this.status = 400;
+                this.message = `The URL host is not allowed for this provider.`;
+                break;
+
             case 'provider_config_creation_failure':
                 this.status = 500;
                 this.message = `Failed to create the Provider Configuration. Please try again.`;
@@ -256,9 +301,19 @@ export class NangoError extends NangoInternalError {
                 this.message = `Failed to perform the action`;
                 break;
 
+            case 'function_failure':
+                this.status = 400;
+                this.message = `Failed to invoke the function`;
+                break;
+
             case 'webhook_failure':
                 this.status = 400;
                 this.message = `Failed to perform the webhook`;
+                break;
+
+            case 'webhook_rate_limit_exceeded':
+                this.status = 429;
+                this.message = `The webhook was not executed because this environment reached its webhook dispatch rate limit`;
                 break;
 
             case 'on_event_failure':
@@ -334,6 +389,14 @@ export class NangoError extends NangoInternalError {
                 }
                 break;
 
+            case 'deputy_token_request_error':
+                this.status = 400;
+                this.message = `The Deputy API returned an error when requesting or refreshing the access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
+                }
+                break;
+
             case 'attio_mcp_token_request_error':
                 this.status = 400;
                 this.message = `The Attio MCP API returned an error when trying to request an access token. Please try again later.`;
@@ -347,6 +410,54 @@ export class NangoError extends NangoInternalError {
                 this.message = `The Attio MCP API returned an error when trying to refresh the access token. Please try again later.`;
                 if (this.payload) {
                     this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
+                }
+                break;
+
+            case 'scrollstash_mcp_token_request_error':
+                this.status = 400;
+                this.message = `The ScrollStash MCP API returned an error when trying to request an access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
+                }
+                break;
+
+            case 'scrollstash_mcp_refresh_token_request_error':
+                this.status = 400;
+                this.message = `The ScrollStash MCP API returned an error when trying to refresh the access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
+                }
+                break;
+
+            case 'linear_mcp_token_request_error':
+                this.status = 400;
+                this.message = `The Linear MCP API returned an error when trying to request an access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : stringifyError(this.payload)}`;
+                }
+                break;
+
+            case 'linear_mcp_refresh_token_request_error':
+                this.status = 400;
+                this.message = `The Linear MCP API returned an error when trying to refresh the access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : stringifyError(this.payload)}`;
+                }
+                break;
+
+            case 'sentry_mcp_token_request_error':
+                this.status = 400;
+                this.message = `The Sentry MCP API returned an error when trying to request an access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : stringifyError(this.payload)}`;
+                }
+                break;
+
+            case 'sentry_mcp_refresh_token_request_error':
+                this.status = 400;
+                this.message = `The Sentry MCP API returned an error when trying to refresh the access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : stringifyError(this.payload)}`;
                 }
                 break;
 
@@ -364,6 +475,27 @@ export class NangoError extends NangoInternalError {
                 if (this.payload) {
                     this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
                 }
+                break;
+
+            case 'microsoft_teams_token_request_error':
+                this.status = 400;
+                this.message = `The Microsoft Teams API returned an error when trying to request an access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
+                }
+                break;
+
+            case 'microsoft_teams_refresh_token_request_error':
+                this.status = 400;
+                this.message = `The Microsoft Teams API returned an error when trying to refresh the access token. Please try again later.`;
+                if (this.payload) {
+                    this.message += ` Error: ${typeof this.payload === 'string' ? this.payload : JSON.stringify(this.payload)}`;
+                }
+                break;
+
+            case 'microsoft_teams_tenant_id_missing':
+                this.status = 400;
+                this.message = `The Microsoft Teams connection is missing a tenant ID. Reconnect the integration to populate it from the authenticated user's JWT.`;
                 break;
 
             case 'refresh_token_external_error':
@@ -444,6 +576,11 @@ export class NangoError extends NangoInternalError {
                 this.message = 'Error creating sync config from a deploy. Please contact support with the sync name and connection details';
                 break;
 
+            case 'error_updating_sync_schedule_frequency':
+                this.status = 500;
+                this.message = 'Error updating the sync schedule frequency during a deploy. Please contact support with the sync name';
+                break;
+
             case 'generic_error_support':
                 this.status = 500;
                 this.message = `An error occurred. Please contact support with this unique id: ${JSON.stringify(this.payload)}`;
@@ -506,6 +643,10 @@ export class NangoError extends NangoInternalError {
                 this.message = `Invalid app secret key. Please make sure the app secret is correct.`;
                 break;
 
+            case 'function_execution_failure':
+                this.message = `The function failed with an error.`;
+                break;
+
             case 'action_script_failure':
                 this.message = `The action script failed with an error: ${stringifyError(this.payload)}`;
                 break;
@@ -516,6 +657,11 @@ export class NangoError extends NangoInternalError {
 
             case 'on_event_script_failure':
                 this.message = `The on-event script failed with an error: ${stringifyError(this.payload)}`;
+                break;
+
+            case 'function_runtime_error':
+                this.status = 500;
+                this.message = 'The function failed with a runtime error';
                 break;
 
             case 'action_script_runtime_error':
@@ -552,6 +698,11 @@ export class NangoError extends NangoInternalError {
             case 'deploy_missing_json_schema_model':
                 this.status = 400;
                 this.message = JSON.stringify(this.payload);
+                break;
+
+            case 'invalid_previous_sync_version':
+                this.status = 400;
+                this.message = `Cannot auto-increment the version for '${this.payload['syncName'] as string}': its previous version ('${this.payload['previousVersion'] as string}') is not a semver (e.g. '1.0.0') or plain number. Specify an explicit version for this deploy.`;
                 break;
 
             case 'invalid_action_input':
@@ -604,6 +755,26 @@ export class NangoError extends NangoInternalError {
                 this.message = `An internal error occurred during the script execution`;
                 break;
 
+            case 'invalid_inline_source':
+                this.status = 400;
+                this.message = 'The inline code is not a valid function body';
+                break;
+
+            case 'inline_function_timeout':
+                this.status = 400;
+                this.message = 'The inline code ran longer than allowed';
+                break;
+
+            case 'inline_function_unsettled':
+                this.status = 400;
+                this.message = 'The inline code awaited something that never settles';
+                break;
+
+            case 'agent_session_result_not_found':
+                this.status = 404;
+                this.message = 'The stored agent session result was not found';
+                break;
+
             case 'wsse_token_generation_error':
                 this.status = 500;
                 this.message = `An error occurred while generating an WSSE token`;
@@ -632,6 +803,36 @@ export class NangoError extends NangoInternalError {
             case 'webhook_missing_token':
                 this.status = 401;
                 this.message = 'Missing webhook token';
+                break;
+
+            case 'webhook_invalid_secret':
+                this.status = 400;
+                this.message = 'Invalid webhook secret configuration';
+                break;
+
+            case 'webhook_invalid_body':
+                this.status = 400;
+                this.message = 'Invalid webhook body';
+                break;
+
+            case 'webhook_missing_shop_domain':
+                this.status = 400;
+                this.message = 'Webhook is missing the shop domain header';
+                break;
+
+            case 'webhook_missing_nango_connection_id':
+                this.status = 400;
+                this.message = 'Webhook is missing the Nango connection id';
+                break;
+
+            case 'webhook_no_connection':
+                this.status = 400;
+                this.message = 'No connection found for this webhook';
+                break;
+
+            case 'webhook_oauth2webhook_failed':
+                this.status = 500;
+                this.message = 'Failed to finish the connection from the webhook';
                 break;
 
             case 'webhook_invalid_payload':
@@ -672,6 +873,11 @@ export class NangoError extends NangoInternalError {
             case 'function_runtime_other':
                 this.status = 500;
                 this.message = 'An unknown error occurred with the function runtime';
+                break;
+
+            case 'function_runtime_event_age_exceeded':
+                this.status = 500;
+                this.message = 'The function was not started because it waited too long to run';
                 break;
 
             case 'execution_timeout':

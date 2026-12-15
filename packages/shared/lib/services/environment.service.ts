@@ -1,10 +1,10 @@
 import * as z from 'zod';
 
 import db from '@nangohq/database';
-import { report, useLambdaKeepWarm } from '@nangohq/utils';
+import { Err, Ok, report, stringToHash, useLambdaKeepWarm } from '@nangohq/utils';
 
 import { PROD_ENVIRONMENT_NAME } from '../constants.js';
-import { configService, externalWebhookService, getGlobalOAuthCallbackUrl } from '../index.js';
+import { externalWebhookService, getGlobalOAuthCallbackUrl } from '../index.js';
 import { LogActionEnum } from '../models/Telemetry.js';
 import { getEncryptionManager } from '../utils/encryption.manager.js';
 import errorManager, { ErrorSourceEnum } from '../utils/error.manager.js';
@@ -13,13 +13,67 @@ import customerKeyService from './customerKey.service.js';
 import { getPlan, lambdaKeepWarmProvisionedConcurrencyMultiplier } from './plans/plans.js';
 import secretService from './secret.service.js';
 
-import type { Orchestrator } from '../index.js';
 import type { Knex } from '@nangohq/database';
-import type { DBEnvironment, DBEnvironmentVariable, SdkLogger } from '@nangohq/types';
+import type { ApiWebhooks, DBEnvironment, DBEnvironmentVariable, DBExternalWebhook, DBPlan, SdkLogger } from '@nangohq/types';
+import type { Result } from '@nangohq/utils';
 
 const TABLE = '_nango_environments';
 
 export const defaultEnvironments = [PROD_ENVIRONMENT_NAME, 'dev'];
+
+export type CreateEnvironmentErrorCode = 'invalid_is_prod_flag' | 'conflict' | 'resource_capped' | 'creation_failed';
+export class CreateEnvironmentError extends Error {
+    constructor(
+        public readonly code: CreateEnvironmentErrorCode,
+        options?: { cause?: unknown }
+    ) {
+        super(code, options);
+    }
+}
+
+export type CreateEnvironmentSettings = {
+    accountId: number;
+    name: string;
+    isProduction?: boolean;
+    callbackUrl?: string;
+    hmacKey?: string;
+    hmacEnabled?: boolean;
+    slackNotifications?: boolean;
+    otlpSettings?: DBEnvironment['otlp_settings'];
+    webhooks?: Partial<ApiWebhooks>;
+    webhookSigningKey?: string;
+    plan?: DBPlan | null;
+};
+
+export type UpdateEnvironmentErrorCode = 'not_found' | 'conflict' | 'cannot_change_prod_environment_name' | 'cannot_toggle_prod_environment' | 'update_failed';
+export class UpdateEnvironmentError extends Error {
+    constructor(
+        public readonly code: UpdateEnvironmentErrorCode,
+        options?: { cause?: unknown }
+    ) {
+        super(code, options);
+    }
+}
+
+export type UpdateEnvironmentSettings = {
+    accountId: number;
+    environmentUuid: string;
+    name?: string;
+    isProduction?: boolean;
+    callbackUrl?: string | null;
+    hmacKey?: string;
+    hmacEnabled?: boolean;
+    slackNotifications?: boolean;
+    otlpSettings?: Partial<NonNullable<DBEnvironment['otlp_settings']>> | null;
+};
+
+type EnvironmentWithSettings = {
+    environment: DBEnvironment;
+    webhooks: DBExternalWebhook;
+    webhookSigningKey: string;
+};
+
+type EnvironmentIdentifier = { type: 'id'; id: number } | { type: 'uuid'; uuid: string };
 
 /** After an environment row exists (outer transaction may still be open). Publishes keep-warm when Lambda + plan tenant isolation are enabled. */
 async function onNewEnvironment(
@@ -56,19 +110,31 @@ async function onNewEnvironment(
 }
 
 class EnvironmentService {
-    async getEnvironmentsByAccountId(account_id: number): Promise<Pick<DBEnvironment, 'id' | 'name' | 'is_production'>[]> {
+    private resolveIsProduction({ name, isProduction }: { name: string; isProduction?: boolean | undefined }): Result<boolean, CreateEnvironmentError> {
+        if (name === PROD_ENVIRONMENT_NAME && isProduction === false) {
+            return Err(new CreateEnvironmentError('invalid_is_prod_flag'));
+        }
+
+        return Ok(name === PROD_ENVIRONMENT_NAME ? true : (isProduction ?? false));
+    }
+
+    async getEnvironmentsByAccountId(
+        account_id: number,
+        filter: { name?: string | undefined } = {}
+    ): Promise<Result<Pick<DBEnvironment, 'id' | 'uuid' | 'name' | 'is_production'>[]>> {
         try {
             const result = await db.knex
-                .select<Pick<DBEnvironment, 'name' | 'id' | 'is_production'>[]>('id', 'name', 'is_production')
+                .select<Pick<DBEnvironment, 'id' | 'uuid' | 'name' | 'is_production'>[]>('id', 'uuid', 'name', 'is_production')
                 .from<DBEnvironment>(TABLE)
                 .where({ account_id, deleted: false })
+                .modify((query) => {
+                    if (filter.name !== undefined) {
+                        query.where({ name: filter.name });
+                    }
+                })
                 .orderBy('name', 'asc');
 
-            if (result == null || result.length == 0) {
-                return [];
-            }
-
-            return result;
+            return Ok(result ?? []);
         } catch (err) {
             errorManager.report(err, {
                 source: ErrorSourceEnum.PLATFORM,
@@ -76,13 +142,13 @@ class EnvironmentService {
                 accountId: account_id
             });
 
-            return [];
+            return Err(err);
         }
     }
 
     async getById(id: number): Promise<DBEnvironment | null> {
         return await db.readOnly.transaction(async (trx) => {
-            const env = await this.getByIdWithoutSecrets(trx, id);
+            const env = await this.getWithoutSecrets(trx, { type: 'id', id });
             if (!env) {
                 return null;
             }
@@ -91,18 +157,35 @@ class EnvironmentService {
         });
     }
 
-    private async getByIdWithoutSecrets(trx: Knex, id: number): Promise<DBEnvironment | null> {
+    async getByIdWithoutSecrets(id: number, accountId: number | null = null): Promise<DBEnvironment | null> {
+        return await db.readOnly.transaction((trx) => this.getWithoutSecrets(trx, { type: 'id', id, accountId }));
+    }
+
+    async getByUuidWithoutSecrets(uuid: string, accountId: number | null = null): Promise<DBEnvironment | null> {
+        return await db.readOnly.transaction((trx) => this.getWithoutSecrets(trx, { type: 'uuid', uuid, accountId }));
+    }
+
+    private async getWithoutSecrets(trx: Knex, identifier: EnvironmentIdentifier & { accountId?: number | null }): Promise<DBEnvironment | null> {
+        const accountId = identifier.accountId ?? null;
         try {
-            const [environment] = await trx<DBEnvironment>(TABLE).select('*').where({ id, deleted: false });
+            const query = trx<DBEnvironment>(TABLE).select('*').where({ deleted: false });
+            if (identifier.type === 'id') {
+                query.andWhere({ id: identifier.id });
+            } else {
+                query.andWhere({ uuid: identifier.uuid });
+            }
+            if (accountId !== null) {
+                query.andWhere({ account_id: accountId });
+            }
+            const [environment] = await query;
             return environment ?? null;
         } catch (err) {
             errorManager.report(err, {
-                environmentId: id,
                 source: ErrorSourceEnum.PLATFORM,
                 operation: LogActionEnum.DATABASE,
-                metadata: {
-                    id
-                }
+                ...(accountId !== null && { accountId }),
+                ...(identifier.type === 'id' ? { environmentId: identifier.id } : { environmentUuid: identifier.uuid }),
+                metadata: identifier.type === 'id' ? { id: identifier.id } : { uuid: identifier.uuid }
             });
             return null;
         }
@@ -119,68 +202,182 @@ class EnvironmentService {
         });
     }
 
-    async createEnvironment(trx = db.knex, { accountId, name }: { accountId: number; name: string }): Promise<DBEnvironment | null> {
-        const isProduction = name === PROD_ENVIRONMENT_NAME;
-        const environment = await trx.transaction(async (innerTrx) => {
-            const [env] = await innerTrx<DBEnvironment>(TABLE).insert({ account_id: accountId, name, is_production: isProduction }).returning('*');
-            if (!env) {
-                innerTrx.rollback();
-                return null;
-            }
-            // Invariant: Every environment always has one default key (used by runners for persist auth).
-            const created = await secretService.createSecret(innerTrx, {
-                environmentId: env.id,
-                displayName: 'default',
-                isDefault: true
-            });
-            if (created.isErr()) {
-                throw created.error;
-            }
-            const secret = created.value;
-            env.secret_key = secret.secret;
-            env.pending_secret_key = null;
-
-            const apiKey = await customerKeyService.createApiKey(innerTrx, {
-                accountId: accountId,
-                environmentId: env.id,
-                displayName: 'Default - Full access'
-            });
-            if (apiKey.isErr()) {
-                throw apiKey.error;
-            }
-
-            const webhookKey = await customerKeyService.createWebhookSigningKey(innerTrx, {
-                accountId: accountId,
-                environmentId: env.id
-            });
-            if (webhookKey.isErr()) {
-                throw webhookKey.error;
-            }
-
-            return env;
-        });
-
-        if (environment) {
-            await onNewEnvironment(trx, { accountId, environmentId: environment.id, isProduction });
+    async createEnvironment(
+        trx = db.knex,
+        {
+            accountId,
+            name,
+            isProduction: isProductionSetting,
+            callbackUrl,
+            hmacKey,
+            hmacEnabled,
+            slackNotifications,
+            otlpSettings,
+            webhooks,
+            webhookSigningKey,
+            plan
+        }: CreateEnvironmentSettings
+    ): Promise<Result<EnvironmentWithSettings, CreateEnvironmentError>> {
+        const isProduction = this.resolveIsProduction({ name, isProduction: isProductionSetting });
+        if (isProduction.isErr()) {
+            return Err(isProduction.error);
         }
-        return environment;
-    }
 
-    async createDefaultEnvironments(trx: Knex, { accountId: accountId }: { accountId: number }): Promise<void> {
-        for (const environment of defaultEnvironments) {
-            const newEnv = await this.createEnvironment(trx, { accountId, name: environment });
-            if (newEnv) {
-                await externalWebhookService.update(trx, {
-                    environment_id: newEnv.id,
+        let environmentId: number | undefined;
+        try {
+            const environments = await trx<DBEnvironment>(TABLE).select('name').where({ account_id: accountId, deleted: false });
+            // NOTE: This preserves the pre-existing race condition in environment-cap enforcement: concurrent creations can each pass this check and exceed the cap.
+            // Environment caps are an upper limit rather than a strict boundary, so a small overflow is acceptable.
+            if (plan && environments.length >= plan.environments_max) {
+                return Err(new CreateEnvironmentError('resource_capped'));
+            }
+            if (environments.some((environment) => environment.name === name)) {
+                return Err(new CreateEnvironmentError('conflict'));
+            }
+
+            const created = await trx.transaction(async (innerTrx): Promise<EnvironmentWithSettings> => {
+                const [env] = await innerTrx<DBEnvironment>(TABLE)
+                    .insert({
+                        account_id: accountId,
+                        name,
+                        is_production: isProduction.value,
+                        ...(callbackUrl !== undefined && { callback_url: callbackUrl }),
+                        ...(hmacKey !== undefined && { hmac_key: hmacKey }),
+                        ...(hmacEnabled !== undefined && { hmac_enabled: hmacEnabled }),
+                        ...(slackNotifications !== undefined && { slack_notifications: slackNotifications }),
+                        ...(otlpSettings !== undefined && { otlp_settings: otlpSettings })
+                    })
+                    .returning('*');
+                if (!env) {
+                    throw Error('failed_to_insert_environment');
+                }
+                environmentId = env.id;
+                // Invariant: Every environment always has one default key (used by runners for persist auth).
+                const createdSecret = await secretService.createSecret(innerTrx, {
+                    environmentId: env.id,
+                    displayName: 'default',
+                    isDefault: true
+                });
+                if (createdSecret.isErr()) {
+                    throw createdSecret.error;
+                }
+                const secret = createdSecret.value;
+                env.secret_key = secret.secret;
+                env.pending_secret_key = null;
+
+                const createdApiKey = await customerKeyService.createApiKey(innerTrx, {
+                    accountId: accountId,
+                    environmentId: env.id,
+                    displayName: 'Default - Full access'
+                });
+                if (createdApiKey.isErr()) {
+                    throw createdApiKey.error;
+                }
+
+                const createdWebhookKey = await customerKeyService.createWebhookSigningKey(innerTrx, {
+                    accountId: accountId,
+                    environmentId: env.id,
+                    ...(webhookSigningKey !== undefined && { secret: webhookSigningKey })
+                });
+                if (createdWebhookKey.isErr()) {
+                    throw createdWebhookKey.error;
+                }
+
+                const webhookSettings = await externalWebhookService.upsert(innerTrx, {
+                    environment_id: env.id,
                     data: {
-                        on_auth_creation: true,
-                        on_auth_refresh_error: true,
-                        on_sync_completion_always: true,
-                        on_sync_error: true
+                        primary_url: webhooks?.primary_url ?? null,
+                        secondary_url: webhooks?.secondary_url ?? null,
+                        on_auth_creation: webhooks?.on_auth_creation ?? true,
+                        on_auth_refresh_error: webhooks?.on_auth_refresh_error ?? true,
+                        on_sync_completion_always: webhooks?.on_sync_completion_always ?? true,
+                        on_sync_error: webhooks?.on_sync_error ?? true,
+                        on_async_action_completion: webhooks?.on_async_action_completion ?? true,
+                        on_connection_deletion: webhooks?.on_connection_deletion ?? true
                     }
                 });
+                if (webhookSettings.isErr()) {
+                    throw webhookSettings.error;
+                }
+
+                return { environment: env, webhooks: webhookSettings.value, webhookSigningKey: createdWebhookKey.value.secret };
+            });
+
+            await onNewEnvironment(trx, { accountId, environmentId: created.environment.id, isProduction: isProduction.value });
+            return Ok(created);
+        } catch (err) {
+            report(err, { accountId, environmentId, environmentName: name });
+            return Err(new CreateEnvironmentError('creation_failed', { cause: err }));
+        }
+    }
+
+    async updateEnvironment(
+        trx = db.knex,
+        { accountId, environmentUuid, name, isProduction, callbackUrl, hmacKey, hmacEnabled, slackNotifications, otlpSettings }: UpdateEnvironmentSettings
+    ): Promise<Result<DBEnvironment, UpdateEnvironmentError>> {
+        try {
+            const environment = await trx<DBEnvironment>(TABLE).where({ uuid: environmentUuid, account_id: accountId, deleted: false }).first();
+            if (!environment) {
+                return Err(new UpdateEnvironmentError('not_found'));
+            }
+
+            if (name !== undefined && name !== environment.name) {
+                if (environment.name === PROD_ENVIRONMENT_NAME) {
+                    return Err(new UpdateEnvironmentError('cannot_change_prod_environment_name'));
+                }
+
+                const existing = await trx<DBEnvironment>(TABLE).where({ account_id: accountId, name, deleted: false }).whereNot('id', environment.id).first();
+                if (existing) {
+                    return Err(new UpdateEnvironmentError('conflict'));
+                }
+            }
+
+            if (isProduction !== undefined && environment.name === PROD_ENVIRONMENT_NAME) {
+                return Err(new UpdateEnvironmentError('cannot_toggle_prod_environment'));
+            }
+
+            const data = {
+                ...(name !== undefined && { name }),
+                ...(isProduction !== undefined && { is_production: isProduction }),
+                ...(callbackUrl !== undefined && { callback_url: callbackUrl }),
+                ...(hmacKey !== undefined && { hmac_key: hmacKey }),
+                ...(hmacEnabled !== undefined && { hmac_enabled: hmacEnabled }),
+                ...(slackNotifications !== undefined && { slack_notifications: slackNotifications }),
+                ...(otlpSettings !== undefined && {
+                    // Merge existing and supplied otlp settings; supplied headers replace the whole set.
+                    otlp_settings:
+                        otlpSettings === null
+                            ? null
+                            : trx.raw(`COALESCE(otlp_settings, '{"endpoint":"","headers":{}}'::jsonb) || ?::jsonb`, [JSON.stringify(otlpSettings)])
+                })
+            };
+            let updatedEnvironment = environment;
+            if (Object.keys(data).length > 0) {
+                const [updated] = await trx<DBEnvironment>(TABLE)
+                    .where({ account_id: accountId, id: environment.id, deleted: false })
+                    .update(data)
+                    .returning('*');
+                if (!updated) {
+                    return Err(new UpdateEnvironmentError('update_failed'));
+                }
+                updatedEnvironment = updated;
+            }
+
+            return Ok(updatedEnvironment);
+        } catch (err) {
+            return Err(new UpdateEnvironmentError('update_failed', { cause: err }));
+        }
+    }
+
+    async createDefaultEnvironments(trx: Knex, { accountId }: { accountId: number }): Promise<Result<void, CreateEnvironmentError>> {
+        for (const environment of defaultEnvironments) {
+            const createdEnv = await this.createEnvironment(trx, { accountId, name: environment });
+            if (createdEnv.isErr()) {
+                return Err(createdEnv.error);
             }
         }
+
+        return Ok();
     }
 
     async getEnvironmentsWithOtlpSettings(): Promise<DBEnvironment[]> {
@@ -219,29 +416,6 @@ class EnvironmentService {
         }
 
         return result[0].slack_notifications;
-    }
-
-    async update({
-        accountId,
-        environmentId,
-        data
-    }: {
-        accountId: number;
-        environmentId: number;
-        data: Omit<Partial<DBEnvironment>, 'account_id' | 'id' | 'created_at' | 'updated_at'>;
-    }): Promise<DBEnvironment | null> {
-        return await db.knex.transaction(async (trx) => {
-            const [environment] = await trx<DBEnvironment>(TABLE)
-                .where({ account_id: accountId, id: environmentId, deleted: false })
-                .update(data)
-                .returning('*');
-            if (!environment) {
-                trx.rollback();
-                return null;
-            }
-            await this.setSecretsOnEnv(trx, environment);
-            return environment;
-        });
     }
 
     async getEnvironmentVariables(environment_id: number): Promise<DBEnvironmentVariable[]> {
@@ -303,19 +477,13 @@ class EnvironmentService {
         return { level };
     }
 
-    async softDelete({ environmentId, orchestrator }: { environmentId: number; orchestrator: Orchestrator }): Promise<void> {
-        const configs = await configService.listProviderConfigs(db.knex, environmentId);
-        for (const config of configs) {
-            // This handles deleting connections and syncs down the line
-            await configService.deleteProviderConfig({
-                id: config.id!,
-                environmentId,
-                providerConfigKey: config.unique_key,
-                orchestrator
-            });
-        }
+    async acquireDeletionLock(trx: Knex, { environmentId }: { environmentId: number }): Promise<void> {
+        const lockKey = stringToHash(`environment_deletion:${environmentId}`);
+        await trx.raw('SELECT pg_advisory_xact_lock(?) as lock_environment_deletion', [lockKey]);
+    }
 
-        await db.knex.from<DBEnvironment>(TABLE).where({ id: environmentId, deleted: false }).update({ deleted: true, deleted_at: new Date() });
+    async softDelete(trx: Knex, { environmentId }: { environmentId: number }): Promise<number> {
+        return await trx.from<DBEnvironment>(TABLE).where({ id: environmentId, deleted: false }).update({ deleted: true, deleted_at: new Date() });
     }
 
     async getSoftDeleted({ limit, olderThan }: { limit: number; olderThan: number }): Promise<DBEnvironment[]> {

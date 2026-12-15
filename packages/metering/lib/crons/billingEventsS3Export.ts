@@ -1,4 +1,4 @@
-import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import tracer from 'dd-trace';
 import * as cron from 'node-cron';
 
@@ -9,23 +9,14 @@ import { getLogger, metrics } from '@nangohq/utils';
 import { envs } from '../env.js';
 
 import type { Lock } from '@nangohq/kvstore';
+import type { ClickHouseClient } from '@nangohq/usage';
 
 const logger = getLogger('cron.billingEventsS3Export');
 // Minute-of-the-hour to fire on (0–59). -1 disables the cron entirely.
 // See CRON_BILLING_EVENTS_S3_HOURLY_EXPORT_MINUTE in packages/utils/lib/environment/parse.ts.
 const cronMinute = envs.CRON_BILLING_EVENTS_S3_HOURLY_EXPORT_MINUTE;
 const bucket = envs.BILLING_EVENTS_S3_BUCKET;
-const roleArn = envs.BILLING_EVENTS_S3_WRITER_ROLE_ARN;
 const region = envs.BILLING_EVENTS_S3_REGION;
-
-// Keyed on the DATA DAY, not the wall clock. Matters at the seam: the
-// Aug 1 00:15 UTC firing exports July 31 data, and July 31 is still
-// pre-cutover — so those rows must ship as "_s3" shadow, not canonical.
-// See BILLING_EVENTS_CUTOVER_AT in packages/utils.
-function dayIsPostCutover(day: string): boolean {
-    if (!envs.BILLING_EVENTS_CUTOVER_AT) return false;
-    return new Date(`${day}T00:00:00Z`) >= new Date(envs.BILLING_EVENTS_CUTOVER_AT);
-}
 
 const LOCK_KEY = 'lock:cron:billingEventsS3Export';
 // Cron fires hourly; lock should expire well before the next tick.
@@ -37,13 +28,14 @@ const lockTtlMs = 30 * 60 * 1000;
 const s3 = new S3Client({ region });
 
 const DEFAULT_DATABASE = 'usage';
-
 export interface MetricSpec {
-    /** Canonical Orb event_name; the suffix is appended at SQL gen time. */
-    canonicalEventName:
+    eventName:
         | 'proxy'
         | 'function_executions'
+        | 'sync_executions'
+        | 'tool_calls'
         | 'data_transfer'
+        | 'sync_data_transfer'
         | 'webhook_forwards'
         | 'billable_actions'
         | 'monthly_active_records'
@@ -63,7 +55,7 @@ export interface MetricSpec {
 // pre-aggregated layout. See https://linear.app/nango/document/orb-billable-metrics-2e0859635bc1
 export const METRICS: MetricSpec[] = [
     {
-        canonicalEventName: 'proxy',
+        eventName: 'proxy',
         select: (day, database) => `
             SELECT
                 account_id, day,
@@ -74,23 +66,61 @@ export const METRICS: MetricSpec[] = [
         `
     },
     {
-        canonicalEventName: 'function_executions',
+        eventName: 'function_executions',
         select: (day, database) => `
             SELECT
                 account_id, day,
                 map(
-                    'count',                toFloat64(SUM(value)),
-                    'telemetry.durationMs', toFloat64(SUM(duration_ms)),
-                    'telemetry.customLogs', toFloat64(SUM(custom_logs)),
-                    'telemetry.compute',    toFloat64(SUM(compute_gbms))
+                    'count',                     toFloat64(SUM(value)),
+                    'telemetry.durationMs',      toFloat64(SUM(duration_ms)),
+                    'telemetry.durationSeconds', toFloat64(SUM(duration_seconds)),
+                    'telemetry.customLogs',      toFloat64(SUM(custom_logs)),
+                    'telemetry.compute',         toFloat64(SUM(compute_gbms))
                 ) AS properties
-            FROM ${database}.daily_function_executions
+            FROM ${database}.daily_function_executions_v2
             WHERE day = toDate('${day}')
             GROUP BY account_id, day
         `
     },
     {
-        canonicalEventName: 'webhook_forwards',
+        eventName: 'sync_executions',
+        select: (day, database) => `
+            SELECT
+                account_id, day,
+                map(
+                    'count',                     toFloat64(SUM(value)),
+                    'telemetry.durationMs',      toFloat64(SUM(duration_ms)),
+                    'telemetry.durationSeconds', toFloat64(SUM(duration_seconds)),
+                    'telemetry.customLogs',      toFloat64(SUM(custom_logs)),
+                    'telemetry.compute',         toFloat64(SUM(compute_gbms))
+                ) AS properties
+            FROM ${database}.daily_function_executions_v2
+            WHERE day = toDate('${day}')
+              AND function_type IN ('sync', 'webhook')
+            GROUP BY account_id, day
+        `
+    },
+    {
+        eventName: 'tool_calls',
+        select: (day, database) => `
+            SELECT
+                account_id, day,
+                map('count', toFloat64(SUM(value))) AS properties
+            FROM (
+                SELECT account_id, day, value
+                FROM ${database}.daily_function_executions_v2
+                WHERE day = toDate('${day}')
+                  AND function_type IN ('action', 'function')
+                UNION ALL
+                SELECT account_id, day, value
+                FROM ${database}.daily_tool_calls
+                WHERE day = toDate('${day}')
+            )
+            GROUP BY account_id, day
+        `
+    },
+    {
+        eventName: 'webhook_forwards',
         select: (day, database) => `
             SELECT
                 account_id, day,
@@ -101,7 +131,7 @@ export const METRICS: MetricSpec[] = [
         `
     },
     {
-        canonicalEventName: 'billable_actions',
+        eventName: 'billable_actions',
         select: (day, database) => `
             SELECT
                 account_id, day,
@@ -112,7 +142,7 @@ export const METRICS: MetricSpec[] = [
         `
     },
     {
-        canonicalEventName: 'monthly_active_records',
+        eventName: 'monthly_active_records',
         select: (day, database) => `
             SELECT
                 account_id, day,
@@ -123,12 +153,12 @@ export const METRICS: MetricSpec[] = [
         `
     },
     {
-        canonicalEventName: 'records',
+        eventName: 'records',
         // Reconstruct Orb's average(count) semantic from the typed-projection MV:
         // inner: SUM across all slices (env/integration/connection/model) per (account, day, batch_id)
         //        → per-firing account total. batch_id is one UUID per metering cron firing.
         // outer: AVG across batches per (account, day)
-        //        → daily average count, matching what Orb received from the legacy HTTP path.
+        //        → daily average count.
         select: (day, database) => `
             SELECT
                 account_id, day,
@@ -143,7 +173,7 @@ export const METRICS: MetricSpec[] = [
         `
     },
     {
-        canonicalEventName: 'billable_connections_v2',
+        eventName: 'billable_connections_v2',
         // Same sum-across-slices-per-batch then average-across-batches pattern as records.
         select: (day, database) => `
             SELECT
@@ -159,42 +189,50 @@ export const METRICS: MetricSpec[] = [
         `
     },
     {
-        canonicalEventName: 'data_transfer',
+        eventName: 'data_transfer',
         // We only bill for egress traffic that can be labeled as DTO.
-        // `count` here is the sum of all egressing bytes matching the where clause;
-        // the per-package-x-callsite-pair properties break that total down into its individual contributors.
+        // `count` here is the sum of all egressing bytes in the billable view;
+        // the per-source properties break that total down into its individual contributors.
         select: (day, database) => `
             SELECT
                 account_id, day,
                 map(
-                    'count',                     toFloat64(SUM(egressed_bytes)),
-                    'server.get_/records',       toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'get_/records')),
-                    'server.get_/proxy',         toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'get_/proxy')),
-                    'server.post_/proxy',        toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'post_/proxy')),
-                    'server.patch_/proxy',       toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'patch_/proxy')),
-                    'server.put_/proxy',         toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'put_/proxy')),
-                    'server.delete_/proxy',      toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'delete_/proxy')),
-                    'server.unknown_/proxy',     toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'unknown_/proxy')),
-                    'server.proxy',              toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'proxy')),
-                    'server.webhook_forward',    toFloat64(SUMIf(egressed_bytes, package = 'server' AND callsite = 'webhook_forward')),
-                    'runner.proxy',              toFloat64(SUMIf(egressed_bytes, package = 'runner' AND callsite = 'proxy')),
-                    'runner.uncontrolled_fetch', toFloat64(SUMIf(egressed_bytes, package = 'runner' AND callsite = 'uncontrolled_fetch'))
+                    'count',                       toFloat64(SUM(egressed_bytes)),
+                    'server.get_/records',         toFloat64(SUMIf(egressed_bytes, source = 'server.get_/records')),
+                    'server.get_/proxy',           toFloat64(SUMIf(egressed_bytes, source = 'server.get_/proxy')),
+                    'server.post_/proxy',          toFloat64(SUMIf(egressed_bytes, source = 'server.post_/proxy')),
+                    'server.patch_/proxy',         toFloat64(SUMIf(egressed_bytes, source = 'server.patch_/proxy')),
+                    'server.put_/proxy',           toFloat64(SUMIf(egressed_bytes, source = 'server.put_/proxy')),
+                    'server.delete_/proxy',        toFloat64(SUMIf(egressed_bytes, source = 'server.delete_/proxy')),
+                    'server.unknown_/proxy',       toFloat64(SUMIf(egressed_bytes, source = 'server.unknown_/proxy')),
+                    'server.proxy',                toFloat64(SUMIf(egressed_bytes, source = 'server.proxy')),
+                    'server.webhook_forward',      toFloat64(SUMIf(egressed_bytes, source = 'server.webhook_forward')),
+                    'runner.proxy',                toFloat64(SUMIf(egressed_bytes, source = 'runner.proxy')),
+                    'runner.uncontrolled_fetch',   toFloat64(SUMIf(egressed_bytes, source = 'runner.uncontrolled_fetch')),
+                    'runner.persist_customer_logs', toFloat64(SUMIf(egressed_bytes, source = 'runner.persist_customer_logs')),
+                    'runner.persist_records',      toFloat64(SUMIf(egressed_bytes, source = 'runner.persist_records'))
                 ) AS properties
-            FROM ${database}.daily_data_transfer
+            FROM ${database}.daily_billable_data_transfer
             WHERE day = toDate('${day}')
-              AND (package, callsite) IN (
-                  ('server', 'get_/records'),
-                  ('server', 'get_/proxy'),
-                  ('server', 'proxy'),
-                  ('server', 'post_/proxy'),
-                  ('server', 'patch_/proxy'),
-                  ('server', 'put_/proxy'),
-                  ('server', 'delete_/proxy'),
-                  ('server', 'unknown_/proxy'),
-                  ('server', 'webhook_forward'),
-                  ('runner', 'proxy'),
-                  ('runner', 'uncontrolled_fetch')
-              )
+            GROUP BY account_id, day
+        `
+    },
+    {
+        eventName: 'sync_data_transfer',
+        select: (day, database) => `
+            SELECT
+                account_id, day,
+                map(
+                    'count',                        toFloat64(SUM(egressed_bytes)),
+                    'server.get_/records',          toFloat64(SUMIf(egressed_bytes, source = 'server.get_/records')),
+                    'runner.proxy',                 toFloat64(SUMIf(egressed_bytes, source = 'runner.proxy')),
+                    'runner.uncontrolled_fetch',    toFloat64(SUMIf(egressed_bytes, source = 'runner.uncontrolled_fetch')),
+                    'runner.persist_customer_logs', toFloat64(SUMIf(egressed_bytes, source = 'runner.persist_customer_logs')),
+                    'runner.persist_records',       toFloat64(SUMIf(egressed_bytes, source = 'runner.persist_records'))
+                ) AS properties
+            FROM ${database}.daily_billable_data_transfer
+            WHERE day = toDate('${day}')
+              AND (is_sync_traffic OR source = 'server.get_/records')
             GROUP BY account_id, day
         `
     }
@@ -205,8 +243,8 @@ export function billingEventsS3ExportCron(): void {
         logger.info(`Skipping (CRON_BILLING_EVENTS_S3_HOURLY_EXPORT_MINUTE=${cronMinute})`);
         return;
     }
-    if (!bucket || !roleArn) {
-        logger.warning(`Skipping (BILLING_EVENTS_S3_BUCKET or BILLING_EVENTS_S3_WRITER_ROLE_ARN not set)`);
+    if (!bucket) {
+        logger.warning(`Skipping (BILLING_EVENTS_S3_BUCKET not set)`);
         return;
     }
     if (!envs.CLICKHOUSE_URL) {
@@ -222,18 +260,14 @@ export function billingEventsS3ExportCron(): void {
     });
 }
 
-function addEventNameSuffix(eventName: MetricSpec['canonicalEventName'], day: string): string {
-    if (eventName === 'data_transfer') {
-        // data_transfer is a new event and thus doesn't need the suffix to support live traffic cutoff.
-        return eventName;
-    }
-    return `${eventName}${dayIsPostCutover(day) ? '' : '_s3'}`;
-}
-
 export async function exec(): Promise<void> {
     await tracer.trace<Promise<void>>('nango.cron.billingEventsS3Export', async () => {
         logger.info(`Starting`);
         await withLock(async () => {
+            if (!bucket) {
+                logger.error(`BILLING_EVENTS_S3_BUCKET not set`);
+                return;
+            }
             const client = clickhouseClient();
             if (!client) {
                 logger.error(`Clickhouse client not configured`);
@@ -243,47 +277,40 @@ export async function exec(): Promise<void> {
             let anyFailure = false;
             try {
                 for (const metric of METRICS) {
-                    const eventName = addEventNameSuffix(metric.canonicalEventName, day);
-                    const key = objectKey({ day, eventName });
+                    const key = objectKey({ day, eventName: metric.eventName });
                     const start = process.hrtime.bigint();
                     // Tracks which step is in flight so a catch can tag the failure
                     // without us having to introspect the thrown error.
                     let step: 's3_check' | 'export' = 's3_check';
                     try {
                         if (await objectExists(key)) {
-                            logger.info(`Skipping ${eventName} for day=${day} (already in s3://${bucket}/${key})`);
+                            logger.info(`Skipping ${metric.eventName} for day=${day} (already in s3://${bucket}/${key})`);
                             continue;
                         }
                         step = 'export';
-                        logger.info(`Exporting ${eventName} for day=${day}`);
-                        // ClickHouse populates `written_rows` in the X-ClickHouse-Summary
-                        // response header once the multipart upload to S3 is complete
-                        // (INSERT INTO FUNCTION s3(...) is atomic — the object either
-                        // exists fully or not at all), so on the success path this row
-                        // count matches the line count in the S3 file exactly.
-                        const res = await client.command({ query: exportSql({ metric, day, eventName, key }) });
-                        const writtenRows = Number(res.summary?.written_rows ?? 0);
-                        logger.info(`Exported ${eventName} for day=${day} (rows=${writtenRows})`);
+                        logger.info(`Exporting ${metric.eventName} for day=${day}`);
+                        const writtenRows = await exportMetric({ client, s3, bucket, metric, day, key });
+                        logger.info(`Exported ${metric.eventName} for day=${day} (rows=${writtenRows})`);
                         metrics.increment(metrics.Types.BILLING_USAGE_CLICKHOUSE_S3_EXPORT_FILE_RESULT, 1, {
-                            metric: metric.canonicalEventName,
+                            metric: metric.eventName,
                             success: 'true'
                         });
                         metrics.increment(metrics.Types.BILLING_USAGE_CLICKHOUSE_S3_EXPORT_ROWS, writtenRows, {
-                            metric: metric.canonicalEventName
+                            metric: metric.eventName
                         });
                     } catch (err) {
                         // Per-metric catch so a single failure (e.g. CH timeout on
                         // a heavy table) does not abort the rest of the run.
                         anyFailure = true;
-                        logger.error(`Failed to export ${eventName} for day=${day} at step=${step}`, err);
+                        logger.error(`Failed to export ${metric.eventName} for day=${day} at step=${step}`, err);
                         metrics.increment(metrics.Types.BILLING_USAGE_CLICKHOUSE_S3_EXPORT_FILE_RESULT, 1, {
-                            metric: metric.canonicalEventName,
+                            metric: metric.eventName,
                             success: 'false',
                             step
                         });
                     } finally {
                         metrics.distribution(metrics.Types.BILLING_USAGE_CLICKHOUSE_S3_EXPORT_DURATION_MS, Number(process.hrtime.bigint() - start) / 1e6, {
-                            metric: metric.canonicalEventName
+                            metric: metric.eventName
                         });
                     }
                 }
@@ -337,27 +364,34 @@ async function withLock(fn: () => Promise<void>): Promise<void> {
     }
 }
 
-/**
- * Returns the SELECT that produces Orb-shaped rows for one metric and one day.
- * Used both as the body of the `INSERT INTO FUNCTION s3(...)` envelope at
- * production runtime, and directly by the integration test (querying it via
- * `client.query` and asserting on the rows).
- */
-export function metricRowsSql({
+export async function exportMetric({
+    client,
+    s3,
+    bucket,
     metric,
     day,
-    eventName,
+    key,
     database = DEFAULT_DATABASE
 }: {
+    client: ClickHouseClient;
+    s3: Pick<S3Client, 'send'>;
+    bucket: string;
     metric: MetricSpec;
     day: string;
-    eventName: string;
+    key: string;
     database?: string;
-}): string {
+}): Promise<number> {
+    const result = await client.query({ query: metricRowsSql({ metric, day, database }), format: 'JSONEachRow' });
+    const body = await result.text();
+    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body }));
+    return body.split('\n').length - 1;
+}
+
+export function metricRowsSql({ metric, day, database = DEFAULT_DATABASE }: { metric: MetricSpec; day: string; database?: string }): string {
     return `
         SELECT
-            concat('${eventName}:', toString(account_id), ':', toString(day)) AS idempotency_key,
-            '${eventName}' AS event_name,
+            concat('${metric.eventName}:', toString(account_id), ':', toString(day)) AS idempotency_key,
+            '${metric.eventName}' AS event_name,
             toString(account_id) AS external_customer_id,
             -- End-of-day so the timestamp falls within Orb's account grace period at
             -- ingestion time (cron runs the day after, so 00:00:00 of D is older than
@@ -372,21 +406,6 @@ export function metricRowsSql({
 function objectKey({ day, eventName }: { day: string; eventName: string }): string {
     const dayCompact = day.replace(/-/g, '');
     return `${dayCompact}/${eventName}.jsonl`;
-}
-
-function exportSql({ metric, day, eventName, key }: { metric: MetricSpec; day: string; eventName: string; key: string }): string {
-    const url = `https://${bucket}.s3.amazonaws.com/${key}`;
-
-    // Argument order matters: ClickHouse 25.8+ docs show s3(url, format, extra_credentials(...)).
-    // Reversing the last two raises a syntax error.
-    return `
-        INSERT INTO FUNCTION s3(
-            '${url}',
-            'JSONEachRow',
-            extra_credentials(role_arn = '${roleArn}')
-        )
-        ${metricRowsSql({ metric, day, eventName })}
-    `;
 }
 
 function yesterdayUTC(): string {

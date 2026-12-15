@@ -2,11 +2,11 @@ import * as z from 'zod';
 
 import { zodErrorToHTTP } from '@nangohq/utils';
 
+import { principalCan } from '../../../authz/principal.js';
 import { integrationCredentialsToPublicApi, integrationToPublicApi } from '../../../formatters/integration.js';
 import { providerConfigKeySchema } from '../../../helpers/validation.js';
-import { hasAuthorizedScope } from '../../../middleware/scope.middleware.js';
 import integrationService from '../../../services/integration.service.js';
-import { asyncWrapperWithEnvironment } from '../../../utils/asyncWrapper.js';
+import { asyncWrapperWithAnyEnvironment } from '../../../utils/asyncWrapper.js';
 
 import type { ApiPublicIntegrationInclude, GetPublicIntegration } from '@nangohq/types';
 
@@ -26,7 +26,7 @@ const validationQuery = z
     })
     .strict();
 
-export const getPublicIntegration = asyncWrapperWithEnvironment<GetPublicIntegration>(async (req, res) => {
+export const getPublicIntegration = asyncWrapperWithAnyEnvironment<GetPublicIntegration>(async (req, res) => {
     const valQuery = validationQuery.safeParse(req.query);
     if (!valQuery.success) {
         res.status(400).send({ error: { code: 'invalid_query_params', errors: zodErrorToHTTP(valQuery.error) } });
@@ -44,8 +44,9 @@ export const getPublicIntegration = asyncWrapperWithEnvironment<GetPublicIntegra
     const query: GetPublicIntegration['Querystring'] = valQuery.data;
 
     const queryInclude = new Set(query.include || []);
-    if (queryInclude.size > 0 && authType !== 'secretKey') {
-        // This endpoint is not reachable any other way right now BUT it's to prevent any future mistakes
+    if (queryInclude.size > 0 && authType !== 'secretKey' && authType !== 'taskToken') {
+        // Session tokens must not ask for webhook or credential includes. A task token may. Credentials are
+        // returned only when principalCan(res.locals, 'environment:integrations:read_credentials') passes below.
         res.status(403).send({ error: { code: 'invalid_permissions', message: "Can't include credentials without a private key" } });
         return;
     }
@@ -55,8 +56,7 @@ export const getPublicIntegration = asyncWrapperWithEnvironment<GetPublicIntegra
         environmentUuid: environment.uuid,
         integrationId: params.uniqueKey,
         includeWebhook: queryInclude.has('webhook'),
-        includeCredentials:
-            queryInclude.has('credentials') && hasAuthorizedScope({ locals: res.locals, requiredScope: 'environment:integrations:read_credentials' })
+        includeCredentials: queryInclude.has('credentials') && principalCan(res.locals, 'environment:integrations:read_credentials')
     });
     if (result.isErr()) {
         if (result.error.code === 'not_found') {
@@ -75,6 +75,7 @@ export const getPublicIntegration = asyncWrapperWithEnvironment<GetPublicIntegra
     }
     if (credentials !== undefined) {
         include.credentials = integrationCredentialsToPublicApi(credentials);
+        req.audit = { ...req.audit, credentialsRead: { targets: [{ id: integration.unique_key, display: integration.display_name ?? undefined }] } };
     }
 
     res.status(200).send({

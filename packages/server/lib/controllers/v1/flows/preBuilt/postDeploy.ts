@@ -1,11 +1,13 @@
 import * as z from 'zod';
 
+import { productTracking } from '@nangohq/shared';
 import { requireEmptyQuery, zodErrorToHTTP } from '@nangohq/utils';
 
 import { providerConfigKeySchema, scriptNameSchema } from '../../../../helpers/validation.js';
+import { LegacyActionsDeprecatedError } from '../../../../services/functionDeployment.service.js';
+import { deployIntegrationTemplate } from '../../../../services/integrationTemplate.service.js';
 import { asyncWrapperWithEnvironment } from '../../../../utils/asyncWrapper.js';
 import { flowConfig } from '../../../sync/deploy/validation.js';
-import { deployIntegrationTemplate } from './helpers.js';
 
 import type { PostPreBuiltDeploy } from '@nangohq/types';
 
@@ -33,13 +35,11 @@ export const postPreBuiltDeploy = asyncWrapperWithEnvironment<PostPreBuiltDeploy
     }
 
     const body: PostPreBuiltDeploy['Body'] = val.data;
-    const { environment, account, plan, user } = res.locals;
+    const { environment, account } = res.locals;
 
     const outcome = await deployIntegrationTemplate({
         environment,
         account,
-        plan,
-        user,
         providerConfigKey: body.providerConfigKey,
         name: body.scriptName,
         type: body.type
@@ -47,11 +47,13 @@ export const postPreBuiltDeploy = asyncWrapperWithEnvironment<PostPreBuiltDeploy
 
     if (!outcome.ok) {
         switch (outcome.reason) {
+            case 'legacy_actions_deprecated': {
+                const error = new LegacyActionsDeprecatedError();
+                res.status(403).send({ error: { code: error.code, message: error.message } });
+                return;
+            }
             case 'integration_not_found':
                 res.status(400).send({ error: { code: 'unknown_provider' } });
-                return;
-            case 'plan_limit':
-                res.status(400).send({ error: { code: 'plan_limit', message: "Can't enable more script, upgrade or extend your trial period" } });
                 return;
             case 'template_not_found':
                 res.status(400).send({ error: { code: 'invalid_body', message: 'No template exists for this provider and script name' } });
@@ -62,5 +64,6 @@ export const postPreBuiltDeploy = asyncWrapperWithEnvironment<PostPreBuiltDeploy
         }
     }
 
+    productTracking.track({ name: 'functions:deploy_create', eventProperties: { source: 'dashboard', is_template: true, function_count: 1 } });
     res.status(201).send({ data: { id: outcome.result.id! } });
 });

@@ -1,7 +1,7 @@
 import { OtlpSpan } from '@nangohq/logs';
 import { Err, getLogger, metrics, Ok } from '@nangohq/utils';
 
-import { deliver, resolveWebhookSettings, shouldSend } from './utils.js';
+import { deliver, resolveWebhookSettings, shouldSend, UNVERIFIED_WEBHOOK_HEADER } from './utils.js';
 
 import type { LogContextGetter } from '@nangohq/logs';
 import type { MeteredBytes } from '@nangohq/shared';
@@ -20,6 +20,7 @@ export const forwardWebhook = async ({
     payload,
     webhookOriginalHeaders,
     logContextGetter,
+    unverified,
     onBytes
 }: {
     integration: IntegrationConfig;
@@ -29,9 +30,11 @@ export const forwardWebhook = async ({
     webhookSettings: DBExternalWebhook | null;
     connectionIds: string[];
     webhookUrlOverrideByConnectionId: Map<string, string>;
-    payload: Record<string, any> | null;
+    payload: unknown;
     webhookOriginalHeaders: Record<string, string>;
     logContextGetter: LogContextGetter;
+    /** Set when the provider signature was not verified, so the forward operation can say so. */
+    unverified?: { reason: string; message: string } | undefined;
     onBytes?: (bytes: MeteredBytes, connectionId: string) => void;
 }): Promise<Result<{ results: { connectionId: string; success: boolean }[] }>> => {
     const safeOnBytes = (bytes: MeteredBytes, connectionId: string) => {
@@ -59,12 +62,23 @@ export const forwardWebhook = async ({
     );
     logCtx.attachSpan(new OtlpSpan(logCtx.operation));
 
+    if (unverified) {
+        void logCtx.warn(unverified.message, {
+            provider: integration.provider,
+            integration: integration.unique_key,
+            reason: unverified.reason
+        });
+    }
+
     const body: NangoForwardWebhookBody = {
         from: integration.provider,
         providerConfigKey: integration.unique_key,
         type: 'forward',
-        payload: payload
+        payload: payload,
+        ...(unverified ? { unverified: true as const } : {})
     };
+
+    const extraHeaders = unverified ? { [UNVERIFIED_WEBHOOK_HEADER]: 'true' } : undefined;
 
     const toWebhooks = (settings: DBExternalWebhook): { url: string; type: string }[] =>
         [
@@ -86,6 +100,7 @@ export const forwardWebhook = async ({
             secret,
             logCtx,
             incomingHeaders: webhookOriginalHeaders,
+            extraHeaders,
             onBytes: (b) => {
                 deliverBytes.sent += b.sent;
                 deliverBytes.received += b.received;
@@ -126,6 +141,7 @@ export const forwardWebhook = async ({
             secret,
             logCtx,
             incomingHeaders: webhookOriginalHeaders,
+            extraHeaders,
             onBytes: (b) => {
                 deliverBytes.sent += b.sent;
                 deliverBytes.received += b.received;

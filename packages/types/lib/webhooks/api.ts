@@ -51,7 +51,8 @@ export type NangoSyncWebhookBody = NangoSyncWebhookBodySuccess | NangoSyncWebhoo
 export interface NangoAuthWebhookBodyBase extends NangoWebhookBase {
     type: 'auth';
     connectionId: string;
-    authMode: AuthModeType;
+    /** 'unknown' when the connection's integration could no longer be resolved (e.g. it was deleted). */
+    authMode: AuthModeType | 'unknown';
     providerConfigKey: string;
     provider: string;
     environment: string;
@@ -84,6 +85,10 @@ export interface NangoForwardWebhookBody extends NangoWebhookBase {
     connectionId?: string;
     providerConfigKey: string;
     payload: unknown;
+    /**
+     * Only present when Nango could not verify the webhook came from the provider
+     */
+    unverified?: true;
 }
 
 // -----

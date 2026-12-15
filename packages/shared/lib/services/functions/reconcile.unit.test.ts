@@ -20,7 +20,8 @@ const artifact = {
     metadata_schema_ref: null,
     checkpoint_schema_ref: null,
     json_schema: { type: 'object' },
-    fileBody: { js: 'export default async function run() {}', ts: 'export default async function run(): Promise<void> {}' }
+    fileBody: { js: 'export default async function run() {}', ts: 'export default async function run(): Promise<void> {}' },
+    source: 'repo'
 } satisfies FunctionDeploymentArtifact;
 
 function deployedFunction({
@@ -37,9 +38,10 @@ function deployedFunction({
     const now = new Date('2026-01-01T00:00:00.000Z');
     const versionId = id * 10;
     return {
-        integration: { id: nangoConfigId, unique_key: artifact.integrationId },
+        integration: { id: nangoConfigId, unique_key: artifact.integrationId, provider: 'github' },
         config: {
             id,
+            uuid: `00000000-0000-4000-8000-${String(id).padStart(12, '0')}`,
             nango_config_id: nangoConfigId,
             environment_id: 1,
             name: artifact.name,
@@ -53,6 +55,7 @@ function deployedFunction({
             id: versionId,
             function_config_id: id,
             description: artifact.description,
+            tags: {},
             file_location: `functions/${versionId}`,
             version: version ?? functionVersionHash(artifact).unwrap(),
             source: 'repo',
@@ -99,7 +102,7 @@ describe(reconcile, () => {
         expect(result.isOk()).toBe(true);
         if (result.isErr()) return;
         expect(result.value.created.map(({ name }) => name)).toStrictEqual([createdArtifact.name]);
-        expect(result.value.updated.map(({ name }) => name)).toStrictEqual([updatedArtifact.name]);
+        expect(result.value.updated.map(({ after: { name } }) => name)).toStrictEqual([updatedArtifact.name]);
         expect(result.value.unchanged.map(({ name }) => name)).toStrictEqual([artifact.name]);
         expect(result.value.deleted.map(({ config }) => config.name)).toStrictEqual([deletedArtifact.name]);
     });

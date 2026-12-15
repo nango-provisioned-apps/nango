@@ -3,19 +3,19 @@ import { useEffect, useRef, useState } from 'react';
 import { Helmet } from 'react-helmet';
 import { useNavigate } from 'react-router-dom';
 
-import { Button } from '@nangohq/design-system';
+import { Button, CopyButton } from '@nangohq/design-system';
 
-import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components-v2/ui/InputOTP';
 import { Checkbox } from '@/components/ui/Checkbox';
-import { CopyButton } from '@/components/ui/CopyButton';
+import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components/ui/InputOTP';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useMFA } from '@/hooks/useMFA';
 import { useToast } from '@/hooks/useToast';
 import DashboardLayout from '@/layout/DashboardLayout';
 import { track } from '@/utils/analytics';
+import { apiErrorCode } from '@/utils/api';
+import { getMFAErrorMessage } from '@/utils/mfaErrors';
 import { MfaStepper } from './components/MfaStepper';
 import { RecoveryCodes } from './components/RecoveryCodes';
-import { getMFAErrorMessage } from './mfaErrors';
 
 import type { MfaStep } from './components/MfaStepper';
 
@@ -41,10 +41,10 @@ export const Enable2FA: React.FC = () => {
 
     const enrollmentStarted = useRef(false);
 
-    const goToSettings = () => navigate('/user-settings');
+    const goToSettings = () => navigate('/profile');
 
     const cancel = (fromStep: 'scan' | 'save') => {
-        track('web:2fa:enable_cancelled', { step: fromStep });
+        track('auth:two_factor_cancel', { step: fromStep });
         goToSettings();
     };
 
@@ -58,7 +58,7 @@ export const Enable2FA: React.FC = () => {
             try {
                 const result = await enroll.mutateAsync();
                 setOtpauthUri(result.data.otpauthUri);
-                track('web:2fa:enable_started', {});
+                track('auth:two_factor_start', {});
             } catch (err) {
                 toast({ title: getMFAErrorMessage(err), variant: 'error' });
                 goToSettings();
@@ -70,10 +70,11 @@ export const Enable2FA: React.FC = () => {
     const verifyAndContinue = async () => {
         try {
             const result = await activate.mutateAsync({ code });
-            track('web:2fa:enabled', {});
+            track('auth:two_factor_complete', { is_success: true });
             setRecoveryCodes(result.data.recoveryCodes);
             setStep('save');
         } catch (err) {
+            track('auth:two_factor_complete', { is_success: false, error_code: apiErrorCode(err) });
             setCode('');
             toast({ title: getMFAErrorMessage(err), variant: 'error' });
         }
@@ -83,11 +84,11 @@ export const Enable2FA: React.FC = () => {
     const hasValidCode = /^\d{6}$/.test(code);
 
     return (
-        <DashboardLayout fullWidth>
+        <DashboardLayout width="narrow">
             <Helmet>
                 <title>Enable 2FA - Nango</title>
             </Helmet>
-            <div className="mx-auto flex max-w-[640px] flex-col gap-8 py-4">
+            <div className="flex flex-col gap-8 py-4">
                 <MfaStepper current={step} />
 
                 <div className="rounded-ds-sm border-ds-hairline border-border-default bg-surface-panel">
@@ -103,15 +104,18 @@ export const Enable2FA: React.FC = () => {
 
                                 {otpauthUri ? (
                                     <>
-                                        <div className="rounded-ds-xs border-ds-hairline border-border-default bg-white p-3">
+                                        <div className="ph-no-capture rounded-ds-xs border-ds-hairline border-border-default bg-white p-3">
                                             <QRCodeSVG value={otpauthUri} size={160} bgColor="#ffffff" fgColor="#000000" />
                                         </div>
                                         <div className="flex flex-col items-center gap-2">
                                             <span className="text-body-small-regular text-text-secondary">Can&apos;t scan? Enter this key manually:</span>
                                             {secret && (
-                                                <div className="flex items-center gap-1 rounded-ds-xs bg-surface-input px-2 py-1 font-mono text-ds-sm text-text-default">
+                                                <div
+                                                    className="flex items-center gap-1 rounded-ds-xs bg-surface-input px-2 py-1 font-mono text-ds-sm text-text-default"
+                                                    data-ph-mask
+                                                >
                                                     <span>{secret}</span>
-                                                    <CopyButton text={secret.replace(/\s/g, '')} />
+                                                    <CopyButton value={secret.replace(/\s/g, '')} size="sm" inline />
                                                 </div>
                                             )}
                                         </div>

@@ -1,13 +1,29 @@
+import db from '@nangohq/database';
 import * as keystore from '@nangohq/keystore';
-import { connectionTagsSchema } from '@nangohq/shared';
-import { Err, Ok } from '@nangohq/utils';
+import { defaultOperationExpiration, endUserToMeta, logContextGetter } from '@nangohq/logs';
+import { buildTagsFromEndUser, configService, ConnectionCreationCappedError, connectionService, connectionTagsSchema } from '@nangohq/shared';
+import { buildConnectUiSessionLink, Err, flagHasPlan, Ok } from '@nangohq/utils';
+
+import { validateConnectionConfigDefaults } from './connectionConfigDefaults.js';
 
 import type { Knex } from '@nangohq/database';
-import type { ConnectSession, ConnectSessionIntegrationConfigDefaults, ConnectSessionOverrides, InternalEndUser, Tags } from '@nangohq/types';
+import type {
+    ConnectSession,
+    ConnectSessionIntegrationConfigDefaults,
+    ConnectSessionOverrides,
+    DBConnection,
+    DBEnvironment,
+    DBPlan,
+    DBTeam,
+    InternalEndUser,
+    Tags
+} from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
 import type { SetOptional } from 'type-fest';
+import type * as z from 'zod';
 
 const CONNECT_SESSIONS_TABLE = 'connect_sessions';
+export const CONNECT_SESSION_TTL_MS = 30 * 60 * 1000;
 
 export interface DBConnectSession {
     readonly id: number;
@@ -81,8 +97,8 @@ export interface ConnectSessionAndEndUser {
     connectSession: ConnectSession;
 }
 
-export async function createConnectSession(
-    db: Knex,
+export async function insertConnectSession(
+    trx: Knex,
     {
         endUserId,
         accountId,
@@ -140,7 +156,7 @@ export async function createConnectSession(
         tags: normalizedTags
     };
 
-    const [session] = await db.insert<DBConnectSession>(dbSession).into(CONNECT_SESSIONS_TABLE).returning('*');
+    const [session] = await trx.insert<DBConnectSession>(dbSession).into(CONNECT_SESSIONS_TABLE).returning('*');
     if (!session) {
         return Err(
             new ConnectSessionError({
@@ -153,8 +169,271 @@ export async function createConnectSession(
     return Ok(ConnectSessionMapper.from(session));
 }
 
+export type CreateConnectSessionErrorCode =
+    | 'connection_not_found'
+    | 'resource_capped'
+    | 'integration_not_found'
+    | 'invalid_connection_config'
+    | 'docs_connect_override_forbidden'
+    | 'session_creation_failed'
+    | 'token_creation_failed';
+
+const RETRYABLE_CREATE_CONNECT_SESSION_ERRORS: Record<CreateConnectSessionErrorCode, boolean> = {
+    connection_not_found: false,
+    resource_capped: false,
+    integration_not_found: false,
+    invalid_connection_config: false,
+    docs_connect_override_forbidden: false,
+    session_creation_failed: true,
+    token_creation_failed: true
+};
+
+export type ConnectSessionIntegrationSource = 'allowedIntegrations' | 'integrationsConfigDefaults' | 'overrides';
+
+export interface MissingConnectSessionIntegration {
+    integrationId: string;
+    source: ConnectSessionIntegrationSource;
+    index?: number | undefined;
+}
+
+export class CreateConnectSessionError extends Error {
+    public readonly code: CreateConnectSessionErrorCode;
+    public readonly retryable: boolean;
+    public readonly missingIntegrations?: MissingConnectSessionIntegration[] | undefined;
+    public readonly issues?: z.core.$ZodIssue[] | undefined;
+
+    constructor({
+        code,
+        message,
+        cause,
+        missingIntegrations,
+        issues
+    }: {
+        code: CreateConnectSessionErrorCode;
+        message: string;
+        cause?: unknown;
+        missingIntegrations?: MissingConnectSessionIntegration[] | undefined;
+        issues?: z.core.$ZodIssue[] | undefined;
+    }) {
+        super(message, { cause });
+        this.name = 'CreateConnectSessionError';
+        this.code = code;
+        this.retryable = RETRYABLE_CREATE_CONNECT_SESSION_ERRORS[code];
+        this.missingIntegrations = missingIntegrations;
+        this.issues = issues;
+    }
+}
+
+export interface CreateConnectSessionParams {
+    account: DBTeam;
+    environment: DBEnvironment;
+    plan: DBPlan | null;
+    isPreview?: boolean | undefined;
+    endUser: InternalEndUser | null;
+    tags?: Tags | undefined;
+    allowedIntegrations?: string[] | undefined;
+    integrationsConfigDefaults?: Record<string, ConnectSessionIntegrationConfigDefaults> | undefined;
+    overrides?: Record<string, ConnectSessionOverrides> | undefined;
+    webhookUrlOverride?: string | undefined;
+    /**
+     * Reauthorises this existing connection instead of creating a new one. The session only allows
+     * its integration, and keeps the connection's tags when it is given none.
+     */
+    reconnect?: { connectionId: string; integrationId: string } | undefined;
+}
+
+export interface CreatedConnectSession {
+    sessionId: number;
+    token: string;
+    connectLink: string;
+    expiresAt: Date;
+}
+
+class ConnectSessionTransactionError extends Error {
+    constructor(public readonly serviceError: CreateConnectSessionError) {
+        super(serviceError.message, { cause: serviceError });
+    }
+}
+
+export async function createConnectSession(params: CreateConnectSessionParams): Promise<Result<CreatedConnectSession, CreateConnectSessionError>> {
+    try {
+        let connection: DBConnection | null = null;
+        if (params.reconnect) {
+            connection = await connectionService.checkIfConnectionExists(db.knex, {
+                connectionId: params.reconnect.connectionId,
+                providerConfigKey: params.reconnect.integrationId,
+                environmentId: params.environment.id
+            });
+            if (!connection) {
+                return Err(new CreateConnectSessionError({ code: 'connection_not_found', message: 'ConnectionID or IntegrationId does not exists' }));
+            }
+        } else if (params.plan && !params.isPreview) {
+            await connectionService.enforceCreationCap(params.environment.id);
+        }
+
+        const allowedIntegrations = params.reconnect ? [params.reconnect.integrationId] : params.allowedIntegrations;
+
+        // Enforce that integrations in `integrationsConfigDefaults` and `overrides` exist, and that the
+        // connection config they preset is valid for the provider
+        const integrationsError = await validateIntegrationReferences({ ...params, allowedIntegrations });
+        if (integrationsError) {
+            return Err(integrationsError);
+        }
+
+        const canOverrideDocsConnectUrl = !flagHasPlan || Boolean(params.plan?.can_override_docs_connect_url);
+        const isOverridingDocsConnectUrl = Object.values(params.overrides || {}).some((value) => value.docs_connect);
+        if (isOverridingDocsConnectUrl && !canOverrideDocsConnectUrl) {
+            return Err(
+                new CreateConnectSessionError({
+                    code: 'docs_connect_override_forbidden',
+                    message: 'You are not allowed to override the docs connect url'
+                })
+            );
+        }
+
+        const generatedTags = buildTagsFromInternalEndUser(params.endUser);
+        let tags: Tags = { ...generatedTags, ...params.tags };
+        if (connection && Object.keys(tags).length === 0) {
+            // Authorising writes the session's tags onto the connection, so none would clear them.
+            tags = connection.tags;
+        }
+        const logCtx = await logContextGetter.create(
+            {
+                operation: { type: 'auth', action: 'create_connection' },
+                meta: { connectSession: params.endUser ? endUserToMeta(params.endUser) : undefined },
+                expiresAt: defaultOperationExpiration.auth()
+            },
+            { account: params.account, environment: params.environment }
+        );
+
+        return await db.knex.transaction(async (trx) => {
+            // create connect session
+            const session = await insertConnectSession(trx, {
+                endUserId: connection?.end_user_id ?? null,
+                accountId: params.account.id,
+                environmentId: params.environment.id,
+                connectionId: connection?.id ?? null,
+                allowedIntegrations: allowedIntegrations?.length ? allowedIntegrations : null,
+                integrationsConfigDefaults: params.integrationsConfigDefaults || null,
+                operationId: logCtx.id,
+                overrides: params.overrides || null,
+                webhookUrlOverride: params.webhookUrlOverride || null,
+                endUser: params.endUser,
+                tags
+            });
+            if (session.isErr()) {
+                throw new ConnectSessionTransactionError(
+                    new CreateConnectSessionError({
+                        code: 'session_creation_failed',
+                        message: 'Failed to create connect session',
+                        cause: session.error
+                    })
+                );
+            }
+
+            // create a private key for the connect session
+            const privateKey = await keystore.createPrivateKey(trx, {
+                displayName: '',
+                accountId: params.account.id,
+                environmentId: params.environment.id,
+                entityType: 'connect_session',
+                entityId: session.value.id,
+                ttlInMs: CONNECT_SESSION_TTL_MS
+            });
+            if (privateKey.isErr()) {
+                throw new ConnectSessionTransactionError(
+                    new CreateConnectSessionError({
+                        code: 'token_creation_failed',
+                        message: 'Failed to create session token',
+                        cause: privateKey.error
+                    })
+                );
+            }
+
+            const [token, storedPrivateKey] = privateKey.value;
+            if (!storedPrivateKey.expiresAt) {
+                throw new ConnectSessionTransactionError(
+                    new CreateConnectSessionError({ code: 'token_creation_failed', message: 'Failed to create session token' })
+                );
+            }
+
+            return Ok({ sessionId: session.value.id, token, connectLink: buildConnectUiSessionLink(token), expiresAt: storedPrivateKey.expiresAt });
+        });
+    } catch (err) {
+        if (err instanceof ConnectionCreationCappedError) {
+            return Err(new CreateConnectSessionError({ code: 'resource_capped', message: err.message, cause: err }));
+        }
+        if (err instanceof ConnectSessionTransactionError) {
+            return Err(err.serviceError);
+        }
+        return Err(new CreateConnectSessionError({ code: 'session_creation_failed', message: 'Failed to create connect session', cause: err }));
+    }
+}
+
+async function validateIntegrationReferences(params: CreateConnectSessionParams): Promise<CreateConnectSessionError | null> {
+    const references: MissingConnectSessionIntegration[] = [
+        ...(params.allowedIntegrations || []).map((integrationId, index) => ({
+            integrationId,
+            source: 'allowedIntegrations' as const,
+            index
+        })),
+        ...Object.keys(params.integrationsConfigDefaults || {}).map((integrationId) => ({
+            integrationId,
+            source: 'integrationsConfigDefaults' as const
+        })),
+        ...Object.keys(params.overrides || {}).map((integrationId) => ({ integrationId, source: 'overrides' as const }))
+    ];
+    if (references.length === 0) {
+        return null;
+    }
+
+    const integrations = await configService.listProviderConfigs(db.knex, params.environment.id);
+    const integrationIds = new Set(integrations.map((integration) => integration.unique_key));
+    const missingIntegrations = references.filter(({ integrationId }) => !integrationIds.has(integrationId));
+    if (missingIntegrations.length > 0) {
+        return new CreateConnectSessionError({
+            code: 'integration_not_found',
+            message: 'One or more integrations do not exist',
+            missingIntegrations
+        });
+    }
+
+    const issues = validateConnectionConfigDefaults(
+        Object.fromEntries(Object.entries(params.integrationsConfigDefaults || {}).map(([integrationId, value]) => [integrationId, value.connectionConfig])),
+        integrations
+    );
+    if (issues.length > 0) {
+        return new CreateConnectSessionError({
+            code: 'invalid_connection_config',
+            message: issues.map(({ message }) => message).join(', '),
+            issues
+        });
+    }
+
+    return null;
+}
+
+function buildTagsFromInternalEndUser(endUser: InternalEndUser | null): Tags {
+    return buildTagsFromEndUser(
+        endUser
+            ? {
+                  id: endUser.endUserId,
+                  email: endUser.email || undefined,
+                  display_name: endUser.displayName || undefined,
+                  tags: endUser.tags || undefined
+              }
+            : null,
+        endUser?.organization
+            ? {
+                  id: endUser.organization.organizationId,
+                  display_name: endUser.organization.displayName || undefined
+              }
+            : null
+    );
+}
+
 export async function getConnectSession(
-    db: Knex,
+    trx: Knex,
     {
         id,
         accountId,
@@ -165,9 +444,9 @@ export async function getConnectSession(
         environmentId: number;
     }
 ): Promise<Result<ConnectSessionAndEndUser, ConnectSessionError>> {
-    const session = await db
+    const session = await trx
         .from<DBConnectSession>(CONNECT_SESSIONS_TABLE)
-        .select<{ connect_session: DBConnectSession }>(db.raw(`row_to_json(${CONNECT_SESSIONS_TABLE}.*) as connect_session`))
+        .select<{ connect_session: DBConnectSession }>(trx.raw(`row_to_json(${CONNECT_SESSIONS_TABLE}.*) as connect_session`))
         .where({
             id,
             account_id: accountId,
@@ -180,14 +459,18 @@ export async function getConnectSession(
     return Ok({ connectSession: ConnectSessionMapper.from(session.connect_session) });
 }
 
-export async function getConnectSessionByToken(db: Knex, token: string): Promise<Result<ConnectSessionAndEndUser, ConnectSessionError>> {
-    const getSession = await keystore.getPrivateKey(db, token);
+export async function getConnectSessionByToken(trx: Knex, token: string): Promise<Result<ConnectSessionAndEndUser, ConnectSessionError>> {
+    const getSession = await keystore.getPrivateKey(trx, token);
     if (getSession.isErr()) {
         return Err(new ConnectSessionError({ code: 'not_found', message: `Token not found`, payload: { token: `${token.substring(0, 32)}...` } }));
     }
 
     const privateKey = getSession.value;
-    const session = await getConnectSession(db, { id: privateKey.entityId, accountId: privateKey.accountId, environmentId: privateKey.environmentId });
+    if (privateKey.entityType !== 'connect_session' || privateKey.entityId === null) {
+        return Err(new ConnectSessionError({ code: 'not_found', message: `Token not found`, payload: { token: `${token.substring(0, 32)}...` } }));
+    }
+
+    const session = await getConnectSession(trx, { id: privateKey.entityId, accountId: privateKey.accountId, environmentId: privateKey.environmentId });
     if (session.isErr()) {
         return Err(session.error);
     }
@@ -195,7 +478,7 @@ export async function getConnectSessionByToken(db: Knex, token: string): Promise
 }
 
 export async function deleteConnectSession(
-    db: Knex,
+    trx: Knex,
     {
         id,
         accountId,
@@ -206,18 +489,18 @@ export async function deleteConnectSession(
         environmentId: number;
     }
 ): Promise<Result<void, ConnectSessionError>> {
-    const deleted = await db<DBConnectSession>(CONNECT_SESSIONS_TABLE).where({ id, account_id: accountId, environment_id: environmentId }).delete();
+    const deleted = await trx<DBConnectSession>(CONNECT_SESSIONS_TABLE).where({ id, account_id: accountId, environment_id: environmentId }).delete();
     if (!deleted) {
         return Err(new ConnectSessionError({ code: 'not_found', message: `Connect session '${id}' not found`, payload: { id, accountId, environmentId } }));
     }
     return Ok(undefined);
 }
 
-export async function deleteExpiredConnectSession(db: Knex, { limit, olderThan }: { limit: number; olderThan: number }): Promise<number> {
+export async function deleteExpiredConnectSession(trx: Knex, { limit, olderThan }: { limit: number; olderThan: number }): Promise<number> {
     const dateThreshold = new Date();
     dateThreshold.setDate(dateThreshold.getDate() - olderThan);
 
-    return await db
+    return await trx
         .from<DBConnectSession>(CONNECT_SESSIONS_TABLE)
         .whereIn('id', function (sub) {
             sub.select('id').from<DBConnectSession>(CONNECT_SESSIONS_TABLE).where('created_at', '<=', dateThreshold.toISOString()).limit(limit);

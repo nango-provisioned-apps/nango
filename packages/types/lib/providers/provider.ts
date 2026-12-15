@@ -34,7 +34,7 @@ export interface SimplifiedJSONSchema {
     prefix?: string;
     suffix?: string;
     doc_section?: string;
-    secret?: string;
+    secret?: boolean;
     automated: boolean;
     enum?: string[];
     // Maps a field value to a warning shown when that value is selected (e.g. discouraged enum options).
@@ -81,16 +81,20 @@ export interface BaseProvider {
     token_params?: Record<string, string>;
     authorization_url_replacements?: Record<string, string>;
     redirect_uri_metadata?: string[];
+    allowed_hosts?: string[]; // hosts (and subdomains) the OAuth authorization, token and refresh URLs may use
     token_response_metadata?: string[];
     webhook_response_metadata?: string[];
     authorization_code_param_in_webhook?: string;
     docs: string;
     docs_connect?: string;
+    mcp_endpoint?: string;
     setup_guide_url?: string;
     token_expiration_buffer?: number; // In seconds.
     webhook_routing_script?: string;
     webhook_user_defined_secret?: boolean;
+    webhook_signature_enforced?: boolean;
     webhook_allowed_query_params?: string[];
+    webhook_get_verification?: boolean;
     post_connection_script?: string;
     pre_connection_deletion_script?: string;
     credentials_verification_script?: string;
@@ -103,7 +107,8 @@ export interface BaseProvider {
     authorization_url_fragment?: string;
     body_format?: OAuthBodyFormatType;
     require_client_certificate?: boolean;
-    token_request_auth_method?: 'basic' | 'custom' | 'private_key_jwt';
+    allow_unverified_https?: boolean;
+    token_request_auth_method?: 'basic' | 'custom' | 'private_key_jwt' | 'none';
     available_scopes?: string[];
 }
 
@@ -160,6 +165,7 @@ export interface ProviderMcpOAUTH2 extends Omit<BaseProvider, 'body_format'> {
 
 export interface ProviderMcpOAuth2Generic extends Omit<BaseProvider, 'body_format'> {
     auth_mode: 'MCP_OAUTH2_GENERIC';
+    mcp_server_url?: string;
 }
 
 export interface ProviderJwt extends BaseProvider {
@@ -245,6 +251,7 @@ export interface ProviderTwoStep extends Omit<BaseProvider, 'body_format'> {
         // jwt-specific
         header?: Record<string, string>;
         payload?: Record<string, string>;
+        singleUse?: boolean;
     };
     assertion_option?: Record<string, SimplifiedJSONSchema>;
     token_expires_in_ms?: number;

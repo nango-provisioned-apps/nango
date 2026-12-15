@@ -1,36 +1,31 @@
 import { Braces, ExternalLink, Info } from 'lucide-react';
 
-import { FieldLabel, Input } from '@nangohq/design-system';
+import { Alert, AlertActions, AlertDescription, FieldLabel, Input } from '@nangohq/design-system';
 
-import { Alert, AlertActions, AlertButtonLink, AlertDescription } from '@/components/ui/Alert';
+import { AlertButtonLink } from '@/components/ui/AlertButtonLink';
 import { CodeBlock } from '@/components/ui/CodeBlock';
 import { useConnection } from '@/hooks/useConnections';
 import { CatalogBadge } from '@/pages/Integrations/components/CatalogBadge';
 import { usePlaygroundStore } from '@/store/playground';
-import { JSON_DISPLAY_LIMIT } from './types';
+import { JSON_DISPLAY_LIMIT } from '@/utils/json';
 
 import type { InputField } from './types';
 
 interface Props {
     env: string;
-    queryEnv: string;
     isSync: boolean;
     inputFields: InputField[];
     inputErrors: Record<string, string>;
     clearInputError: (name: string) => void;
 }
 
-export const PlaygroundInputs: React.FC<Props> = ({ env, queryEnv, isSync, inputFields, inputErrors, clearInputError }) => {
+export const PlaygroundInputs: React.FC<Props> = ({ env, isSync, inputFields, inputErrors, clearInputError }) => {
     const playgroundIntegration = usePlaygroundStore((s) => s.integration);
     const playgroundConnection = usePlaygroundStore((s) => s.connection);
     const inputValues = usePlaygroundStore((s) => s.inputValues);
     const setPlaygroundInputValue = usePlaygroundStore((s) => s.setInputValue);
-    const setPlaygroundOpen = usePlaygroundStore((s) => s.setOpen);
 
-    const connectionDetailsQuery = useConnection(
-        { env: queryEnv, provider_config_key: playgroundIntegration || '' },
-        { connectionId: playgroundConnection || '' }
-    );
+    const connectionDetailsQuery = useConnection({ env, provider_config_key: playgroundIntegration || '' }, { connectionId: playgroundConnection || '' });
     const connectionMetadata = connectionDetailsQuery.data?.connection?.metadata ?? null;
 
     if (isSync) {
@@ -38,25 +33,21 @@ export const PlaygroundInputs: React.FC<Props> = ({ env, queryEnv, isSync, input
             <div className="grid grid-cols-[110px_1fr] gap-x-4">
                 <FieldLabel>Metadata</FieldLabel>
                 <div className="min-w-0 flex flex-col gap-3">
-                    <Alert variant="info" className="px-3 py-2" actionsBelow>
+                    <Alert variant="info" size="compact">
                         <Info />
-                        <AlertDescription className="text-body-small-regular">
+                        <AlertDescription>
                             Sync inputs are read from the connection metadata. Edit metadata via the Nango API or on the connection&apos;s Auth tab.
                         </AlertDescription>
                         <AlertActions>
                             {playgroundIntegration && playgroundConnection && (
-                                <AlertButtonLink
-                                    to={`/${env}/connections/${playgroundIntegration}/${encodeURIComponent(playgroundConnection)}/auth`}
-                                    variant="info-secondary"
-                                    onClick={() => setPlaygroundOpen(false)}
-                                >
+                                <AlertButtonLink to={`/${env}/connections/${playgroundIntegration}/${encodeURIComponent(playgroundConnection)}/auth`}>
                                     View metadata
                                 </AlertButtonLink>
                             )}
                             <AlertButtonLink
-                                to="https://nango.dev/docs/getting-started/use-cases/customer-configuration"
-                                variant="info"
-                                onClick={() => setPlaygroundOpen(false)}
+                                to="https://nango.dev/docs/guides/auth/connection-tags-configuration-metadata#connection-metadata"
+                                target="_blank"
+                                rel="noopener noreferrer"
                             >
                                 Docs <ExternalLink />
                             </AlertButtonLink>
@@ -73,9 +64,9 @@ export const PlaygroundInputs: React.FC<Props> = ({ env, queryEnv, isSync, input
                             return (
                                 <div key={field.name} className="flex flex-col gap-1">
                                     <div className="flex items-center justify-between gap-3">
-                                        <span className="text-text-strong text-body-medium-medium">
+                                        <span className="text-text-strong text-body-medium-regular">
                                             {field.name}
-                                            {field.required && <span className="text-status-danger-text text-body-medium-medium">*</span>}
+                                            {field.required && <span className="text-status-danger-text text-body-medium-regular">*</span>}
                                         </span>
                                         <CatalogBadge variant="light">{field.type}</CatalogBadge>
                                     </div>
@@ -116,9 +107,9 @@ export const PlaygroundInputs: React.FC<Props> = ({ env, queryEnv, isSync, input
                 {inputFields.map((field) => (
                     <div key={field.name} className="flex flex-col gap-1">
                         <div className="flex items-center justify-between gap-3">
-                            <span className="text-text-strong text-body-medium-medium">
+                            <span className="text-text-strong text-body-medium-regular">
                                 {field.name}
-                                {field.required && <span className="text-status-danger-text text-body-medium-medium">*</span>}
+                                {field.required && <span className="text-status-danger-text text-body-medium-regular">*</span>}
                             </span>
                             <CatalogBadge variant="light">{field.type}</CatalogBadge>
                         </div>

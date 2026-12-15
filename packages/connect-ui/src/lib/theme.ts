@@ -1,85 +1,86 @@
+import { useEffect, useLayoutEffect, useState } from 'react';
+
+import { contrastRatio, MIN_NON_TEXT_CONTRAST, parseCssColor, pickTextColor, toHex, WHITE } from './color';
+import { useGlobal } from './store';
+
+import type { Rgb } from './color';
 import type { ConnectUIThemeSettings, Theme } from '@nangohq/types';
+
+const THEME_TIMEOUT_MS = 3000;
 
 export function isValidTheme(theme: string): theme is Theme {
     return ['light', 'dark', 'system'].includes(theme);
 }
 
-export function setTheme(theme: Theme) {
-    document.documentElement.classList.toggle('dark', theme === 'dark' || (theme === 'system' && getSystemTheme() === 'dark'));
+export function useAppliedTheme(): { appliedTheme: 'light' | 'dark'; isPending: boolean } {
+    const theme = useGlobal((state) => state.theme);
+    const settings = useGlobal((state) => state.settings);
+    const systemTheme = useSystemTheme();
+
+    const appliedTheme = !theme || theme === 'system' ? systemTheme : theme;
+
+    useEffect(() => {
+        if (theme) {
+            return;
+        }
+        const timeout = setTimeout(() => useGlobal.getState().setTheme('system'), THEME_TIMEOUT_MS);
+        return () => clearTimeout(timeout);
+    }, [theme]);
+
+    useLayoutEffect(() => {
+        document.documentElement.dataset['theme'] = appliedTheme;
+        if (settings) {
+            setColors(settings.theme, appliedTheme);
+        }
+    }, [appliedTheme, settings]);
+
+    return { appliedTheme, isPending: !theme };
 }
 
-/* Resolves system theme to light or dark, otherwise returns the theme */
-export function getEffectiveTheme(theme: Theme): 'light' | 'dark' {
-    return theme === 'system' ? getSystemTheme() : theme;
+function useSystemTheme(): 'light' | 'dark' {
+    const [systemTheme, setSystemTheme] = useState(getSystemTheme);
+
+    useEffect(() => {
+        const query = window.matchMedia('(prefers-color-scheme: dark)');
+        const onChange = (event: MediaQueryListEvent) => setSystemTheme(event.matches ? 'dark' : 'light');
+        query.addEventListener('change', onChange);
+        return () => query.removeEventListener('change', onChange);
+    }, []);
+
+    return systemTheme;
 }
 
-export function getSystemTheme(): 'light' | 'dark' {
+function getSystemTheme(): 'light' | 'dark' {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-export function setColors(theme: ConnectUIThemeSettings, themeToUse: Theme): void {
+function setColors(theme: ConnectUIThemeSettings, appliedTheme: 'light' | 'dark'): void {
     const root = document.documentElement;
+    const primary = theme[appliedTheme].primary;
+    const rgb = primary ? parseCssColor(primary) : undefined;
 
-    const effectiveTheme = getEffectiveTheme(themeToUse);
-    if (effectiveTheme === 'light') {
-        const lightPrimary = theme.light.primary;
-        if (lightPrimary) {
-            root.style.setProperty('--color-primary', lightPrimary);
-            const lightBrandHex = cssColorToHex(lightPrimary);
-            root.style.setProperty('--color-on-primary', hexColorIsDark(lightBrandHex) ? '#ffffff' : '#000000');
-        }
+    if (!rgb) {
+        delete root.dataset['customerPrimary'];
+        delete root.dataset['customerFocusRing'];
+        root.style.removeProperty('--customer-primary');
+        root.style.removeProperty('--customer-on-primary');
+        return;
     }
 
-    if (effectiveTheme === 'dark') {
-        const darkPrimary = theme.dark.primary;
-        if (darkPrimary) {
-            root.style.setProperty('--color-primary', darkPrimary);
-            const darkBrandHex = cssColorToHex(darkPrimary);
-            root.style.setProperty('--color-on-primary', hexColorIsDark(darkBrandHex) ? '#ffffff' : '#000000');
-        }
+    root.dataset['customerPrimary'] = '';
+    root.style.setProperty('--customer-primary', toHex(rgb));
+    root.style.setProperty('--customer-on-primary', toHex(pickTextColor(rgb)));
+
+    if (focusRingNeighbours(appliedTheme).every((neighbour) => contrastRatio(rgb, neighbour) >= MIN_NON_TEXT_CONTRAST)) {
+        root.dataset['customerFocusRing'] = '';
+    } else {
+        delete root.dataset['customerFocusRing'];
     }
 }
 
-/**
- * Converts any CSS color (hex, rgb, hsl, named colors, etc.) to hex format
- * @param cssColor - Any valid CSS color string
- * @returns Hex color string (e.g., "red" -> "#ff0000")
- */
-function cssColorToHex(cssColor: string): string {
-    if (cssColor.startsWith('#')) {
-        return cssColor;
-    }
-
-    // Create a temporary element to leverage browser's color parsing
-    const tempElement = document.createElement('div');
-    tempElement.style.color = cssColor;
-    document.body.appendChild(tempElement);
-
-    // Get the computed color value
-    const computedColor = window.getComputedStyle(tempElement).color;
-
-    // Clean up
-    document.body.removeChild(tempElement);
-
-    // Convert rgb(r,g,b) to hex
-    const rgbMatch = computedColor.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
-    if (rgbMatch) {
-        const r = parseInt(rgbMatch[1], 10);
-        const g = parseInt(rgbMatch[2], 10);
-        const b = parseInt(rgbMatch[3], 10);
-        return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
-    }
-
-    // Fallback: return the original color if parsing fails
-    return cssColor;
-}
-
-// From: https://stackoverflow.com/a/41491220
-
-function hexColorIsDark(bgColor: string) {
-    const color = bgColor.charAt(0) === '#' ? bgColor.substring(1, 7) : bgColor;
-    const r = parseInt(color.substring(0, 2), 16); // hexToR
-    const g = parseInt(color.substring(2, 4), 16); // hexToG
-    const b = parseInt(color.substring(4, 6), 16); // hexToB
-    return r * 0.299 + g * 0.587 + b * 0.114 <= 186;
+// The ring sits between the gap inside it and the panel outside it, and must contrast with both.
+function focusRingNeighbours(appliedTheme: 'light' | 'dark'): Rgb[] {
+    const styles = getComputedStyle(document.documentElement);
+    const gapToken = appliedTheme === 'dark' ? '--ds-color-neutral-975' : '--ds-color-neutral-50';
+    return [gapToken, '--surface-panel'].map((token) => parseCssColor(styles.getPropertyValue(token).trim()) ?? WHITE);
 }

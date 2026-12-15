@@ -1,7 +1,7 @@
 import * as z from 'zod';
 
-import { Cursor, records as recordsService } from '@nangohq/records';
-import { connectionService } from '@nangohq/shared';
+import { Cursor, recordModelName, records as recordsService } from '@nangohq/records';
+import { connectionService, isAgentSessionResultModel } from '@nangohq/shared';
 import { requireEmptyBody, zodErrorToHTTP } from '@nangohq/utils';
 
 import { connectionIdSchema, envSchema, providerConfigKeySchema, variantSchema } from '../../../../../helpers/validation.js';
@@ -24,7 +24,11 @@ const queryStringValidation = z
     .object({
         env: envSchema,
         provider_config_key: providerConfigKeySchema,
-        model: z.string().min(1).max(255),
+        model: z
+            .string()
+            .min(1)
+            .max(255)
+            .refine((model) => !isAgentSessionResultModel(model), { message: 'Invalid model' }),
         variant: variantSchema.optional(),
         cursor: z
             .string()
@@ -80,7 +84,7 @@ export const getConnectionRecords = asyncWrapperWithEnvironment<GetConnectionRec
         return;
     }
 
-    const modelName = toRecordModelName(query.model, query.variant);
+    const modelName = recordModelName(query.model, query.variant);
     const connectionPkId = connection.value.connection.id;
 
     if (query.record_id) {
@@ -139,11 +143,3 @@ export const getConnectionRecords = asyncWrapperWithEnvironment<GetConnectionRec
         }
     });
 });
-
-function toRecordModelName(model: string, variant?: string | null) {
-    if (!variant || variant === 'base') {
-        return model;
-    }
-
-    return `${model}::${variant}`;
-}

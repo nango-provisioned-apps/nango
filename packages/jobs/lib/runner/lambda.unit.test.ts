@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { TASK_TOKEN_DISPATCH_BUFFER_SECS } from '../internal-auth.js';
 import { assertInternalTlsCompatibleWithLambda, lambdaNodeProvider } from './lambda.js';
 
 import type { Node } from '@nangohq/fleet';
@@ -73,6 +74,8 @@ vi.mock('../env.js', () => ({
         NANGO_PROXY_BASE_URL_OVERRIDE_ENABLED: false,
         NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST: [],
         NANGO_OUTBOUND_URL_POLICY: null,
+        NANGO_PROXY_IDLE_TIMEOUT_MS: 300_000,
+        NANGO_PROXY_MAX_RETRY_WAIT_MS: 600_000,
         DD_ENV: 'test',
         DD_SITE: 'datadoghq.com',
         DD_API_KEY_SECRET_ARN: 'arn:aws:secretsmanager:us-west-2:1:secret:dd',
@@ -141,5 +144,39 @@ describe('lambda function environment', () => {
         const { Variables: variables } = created.input['Environment'] as { Variables: Record<string, string> };
         expect(Object.keys(variables).filter((key) => key.includes('TLS'))).toEqual([]);
         expect(JSON.stringify(variables)).not.toContain('BEGIN');
+        expect(variables).not.toHaveProperty('NANGO_INTERNAL_AUTH_TOKEN');
+        expect(variables).not.toHaveProperty('NANGO_INTERNAL_AUTH_SIGNING_KEY');
+        expect(Object.keys(variables).filter((key) => key.startsWith('NANGO_INTERNAL_AUTH'))).toEqual([]);
+    });
+
+    it('should pass the proxy timeouts to the function', async () => {
+        const res = await lambdaNodeProvider.start(node);
+        expect(res.isOk()).toBe(true);
+
+        const created = await vi.waitFor(() => {
+            const command = sent.find((call) => call.commandName === 'CreateFunctionCommand');
+            if (!command) {
+                throw new Error('CreateFunctionCommand was never sent');
+            }
+            return command;
+        });
+
+        const { Variables: variables } = created.input['Environment'] as { Variables: Record<string, string> };
+        expect(variables).toMatchObject({ NANGO_PROXY_IDLE_TIMEOUT_MS: '300000', NANGO_PROXY_MAX_RETRY_WAIT_MS: '600000' });
+    });
+
+    it('drops an async invoke that waits longer than the task token buffer', async () => {
+        const res = await lambdaNodeProvider.start(node);
+        expect(res.isOk()).toBe(true);
+
+        const eventConfig = await vi.waitFor(() => {
+            const command = sent.find((call) => call.commandName === 'PutFunctionEventInvokeConfigCommand');
+            if (!command) {
+                throw new Error('PutFunctionEventInvokeConfigCommand was never sent');
+            }
+            return command;
+        });
+
+        expect(eventConfig.input['MaximumEventAgeInSeconds']).toBe(TASK_TOKEN_DISPATCH_BUFFER_SECS);
     });
 });

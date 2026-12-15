@@ -5,11 +5,12 @@ import { destroy as destroyFeatureFlags, initialize as initializeFeatureFlags } 
 import { generateImage } from '@nangohq/fleet';
 import { destroy as destroyKvstore } from '@nangohq/kvstore';
 import { destroy as destroyLogs, otlp } from '@nangohq/logs';
-import { getOtlpRoutes } from '@nangohq/shared';
-import { getLogger, once, report, stringifyError } from '@nangohq/utils';
+import { getOtlpRoutes, loadCatalog } from '@nangohq/shared';
+import { getLogger, metrics, once, report, stringifyError } from '@nangohq/utils';
 
 import { orchestratorClient } from './clients.js';
 import { envs } from './env.js';
+import { assertRunnerAuthMaterial } from './internal-auth.js';
 import { LambdaInvocationsProcessor } from './invocations/lambda.processor.js';
 import { Processor } from './processor/processor.js';
 import { LambdaKeepWarmProcessor } from './processors/lambdaKeepWarm.processor.js';
@@ -35,7 +36,10 @@ process.on('uncaughtException', (err) => {
 
 try {
     await initializeFeatureFlags();
+    // Read before running any task, rather than in the first one that needs the catalog.
+    loadCatalog();
     assertInternalTlsCompatibleWithLambda();
+    assertRunnerAuthMaterial();
 
     const port = envs.NANGO_JOBS_PORT;
     const orchestratorUrl = envs.ORCHESTRATOR_SERVICE_URL;
@@ -58,7 +62,10 @@ try {
               maxMessages: envs.NANGO_TASK_DISPATCH_MAX_MESSAGES,
               waitTimeSeconds: envs.NANGO_TASK_DISPATCH_WAIT_TIME_SECONDS,
               visibilityTimeoutSeconds: envs.NANGO_TASK_DISPATCH_VISIBILITY_TIMEOUT_SECONDS,
-              maxAgeMs: envs.NANGO_TASK_DISPATCH_MAX_AGE_SECONDS * 1000
+              maxAgeMs: envs.NANGO_TASK_DISPATCH_MAX_AGE_SECONDS * 1000,
+              rateLimitThrottleMaxMs: envs.NANGO_TASK_DISPATCH_RATE_LIMIT_THROTTLE_MAX_MS,
+              deferJitterRatio: envs.NANGO_TASK_DISPATCH_DEFER_JITTER_RATIO,
+              taskCapDeferMs: envs.NANGO_TASK_DISPATCH_TASK_CAP_DEFER_MS
           })
         : undefined;
 
@@ -93,14 +100,26 @@ try {
         logger.info('Closing...');
         clearTimeout(healthCheck);
 
-        // eslint-disable-next-line @typescript-eslint/no-misused-promises
-        srv.close(async () => {
-            otlp.stop();
+        const consumersStopped = (async () => {
+            logger.info('Closing consumers...');
             await processor.stop();
             await invocationsProcessor.stop();
             if (webhookDispatchConsumer) {
                 await webhookDispatchConsumer.stop();
             }
+            logger.info('Consumers closed');
+        })();
+        const serverClosed = new Promise<void>((resolve) => {
+            logger.info('Closing HTTP server...');
+            srv.close(() => {
+                logger.info('HTTP server closed');
+                resolve();
+            });
+        });
+
+        void (async () => {
+            await Promise.all([consumersStopped, serverClosed]);
+            otlp.stop();
             await destroyFeatureFlags();
             await destroyLogs();
             await stopFleets();
@@ -110,8 +129,9 @@ try {
             await pubsub.disconnect();
             console.info('Closed');
 
+            await metrics.flush();
             process.exit();
-        });
+        })();
     });
 
     process.on('SIGINT', () => {

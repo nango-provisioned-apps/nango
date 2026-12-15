@@ -3,7 +3,7 @@ title: 'Salesforce JWT - How do I link my account?'
 sidebarTitle: 'Salesforce JWT'
 ---
 
-# Overview
+## Overview
 
 To authenticate with Salesforce using JWT, you need:
 
@@ -111,6 +111,10 @@ The **Username** you use for JWT must belong to a user who has one of the profil
 4. On the user detail page, copy the **Username** value.
 
 <img src="/api-integrations/salesforce-jwt/users.png" />
+
+<Note>
+From March 30, 2027, Salesforce requires PKCE, refresh token rotation, and a proof-of-possession control on apps installed in new orgs. This flow doesn't use refresh tokens, but check your app on the **Insights** page in Salesforce **Setup**. If Salesforce flags it as missing controls, restrict refresh tokens to Nango's IP addresses as described in [Restrict refresh tokens to Nango IP addresses](/api-integrations/salesforce/salesforce-api-oauth-app-setup#restrict-refresh-tokens-to-nango-ip-addresses). Nango's outbound IP addresses are listed under [Network access](/guides/platform/security#network-access).
+</Note>
 
 #### Step 7: Enter credentials in the Connect UI
 

@@ -7,6 +7,7 @@ import type {
     GetPublicConnection,
     GetPublicIntegration,
     HTTP_METHOD,
+    HttpResponse,
     NangoRecord,
     PostPublicTrigger,
     RunnerFlags
@@ -30,7 +31,7 @@ interface Pagination {
     response_path?: string;
     limit_name_in_request: string;
     in_body?: boolean;
-    on_page?: (paginationState: { nextPageParam?: string | number | undefined; response: AxiosResponse }) => Promise<void>;
+    on_page?: (paginationState: { nextPageParam?: string | number | undefined; response: HttpResponse<any> }) => Promise<void>;
 }
 interface CursorPagination extends Pagination {
     cursor_path_in_response: string;
@@ -390,7 +391,13 @@ export declare class NangoAction {
      * Uncontrolled fetch is a regular fetch without retry or credentials injection.
      * Only use that method when you want to access resources that are unrelated to the current connection/provider.
      */
-    uncontrolledFetch(options: { url: URL; method?: HTTP_METHOD; headers?: Record<string, string> | undefined; body?: string | null }): Promise<Response>;
+    uncontrolledFetch(options: {
+        url: URL;
+        method?: HTTP_METHOD;
+        headers?: Record<string, string> | undefined;
+        body?: string | null;
+        redirect?: 'follow' | 'error' | undefined;
+    }): Promise<Response>;
     tryAcquireLock(props: { key: string; ttlMs: number }): Promise<boolean>;
     releaseLock(props: { key: string }): Promise<boolean>;
     private sendLogToPersist;

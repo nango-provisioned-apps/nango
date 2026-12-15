@@ -1,0 +1,310 @@
+---
+title: 'Agent sessions'
+sidebarTitle: 'Overview'
+description: 'Connect your AI agent to 1,800+ APIs.'
+---
+
+Agent sessions are an optimized interface for AI agents to use integrations. Connect your agent to Nango once through MCP to access 1,800+ APIs.
+
+- **27,000+ ready-to-use tools.** Nango keeps them up to date and improves them using insights from hundreds of millions of production calls.
+- **Fewer tokens.** On-demand tool search and concise tool responses keep the agent's context small.
+- **You control access.** Choose whose accounts the agent uses and what it can do. The agent never sees provider API credentials.
+- **Traceable calls.** See what the agent called and why in Nango Logs.
+
+## How sessions work
+
+Your backend creates a session and gives the agent an MCP URL and a scoped token.
+
+- **[Tenant](/guides/agent-sessions/tenant)** selects whose connections the agent can use.
+- **[Toolset](/guides/agent-sessions/toolsets)** selects which integrations and tools it can call.
+- **[Meta tools](/guides/agent-sessions/meta-tools)** let it find and run tools and connect integrations.
+
+## Quickstart
+
+<Steps>
+  <Step id="create-session" title="Create a session from your backend">
+  By default, a session covers every tool on the integrations the tenant has a connection for.
+
+  To define the tenant, select the connections the agent may use with tag selectors:
+  ```bash
+  curl --request POST \
+    --url 'https://api.nango.dev/sessions' \
+    --header 'Authorization: Bearer <NANGO-API-KEY>' \
+    --header 'Content-Type: application/json' \
+    --data '{
+      "tenant": {
+        "connections": {
+          "any": [{ "tags": { "organization_id": "acme", "workspace": "marketing" } }]
+        }
+      }
+    }'
+  ```
+
+  Requires an API key with the `environment:agent_sessions:write` scope. See [API key scopes](/reference/backend/http-api/api-keys#scopes).
+
+  This returns a ready-to-use session:
+  ```json
+  {
+    "data": {
+      "session_id": "0f4a...",
+      "session_token": "nango_agent_session_...",
+      "mcp_url": "https://api.nango.dev/session/0f4a.../mcp",
+      "expires_at": "2026-09-15T10:00:00.000Z",
+      "toolset": {
+        "notion": { "connected": true, "tools_pinned": 0, "tools_searchable": 12 },
+        "slack": { "connected": true, "tools_pinned": 0, "tools_searchable": 7 }
+      },
+      "meta_tools": { "nango_tool_search": true, "nango_execute": true, "nango_proxy": false }
+    }
+  }
+  ```
+  </Step>
+  <Step id="pass-mcp" title="Pass the MCP server to your agent">
+  Pass the `mcp_url` to your agent, with the `session_token` as bearer auth:
+
+  <Tabs>
+    <Tab title="OpenAI">
+    ```typescript
+    import OpenAI from "openai";
+
+    const client = new OpenAI();
+
+    const response = await client.responses.create({
+      model: "gpt-5.6",
+      input: "Summarize the last 5 emails in the user's inbox",
+      tools: [
+        {
+          type: "mcp",
+          server_label: "nango", // Or a name suitable for your session
+          server_url: "<mcp_url>",
+          authorization: "<session_token>",
+          require_approval: "never"
+        }
+      ]
+    });
+
+    console.log(response.output_text);
+    ```
+
+    The Responses API never stores the `authorization` value, so send it on every request.
+    </Tab>
+
+    <Tab title="Anthropic">
+    ```typescript
+    import Anthropic from "@anthropic-ai/sdk";
+
+    const client = new Anthropic();
+
+    const message = await client.beta.messages.create({
+      model: "claude-opus-5",
+      max_tokens: 1024,
+      messages: [{ role: "user", content: "Summarize the last 5 emails in the user's inbox" }],
+      mcp_servers: [
+        {
+          type: "url",
+          name: "nango",
+          url: "<mcp_url>",
+          authorization_token: "<session_token>"
+        }
+      ],
+      tools: [{ type: "mcp_toolset", mcp_server_name: "nango" }],
+      betas: ["mcp-client-2025-11-20"]
+    });
+
+    console.log(message.content);
+    ```
+
+    The MCP connector is behind the `mcp-client-2025-11-20` beta.
+    </Tab>
+
+    <Tab title="Vercel AI SDK">
+    ```typescript
+    import { createMCPClient } from "@ai-sdk/mcp";
+    import { openai } from "@ai-sdk/openai";
+    import { generateText, stepCountIs } from "ai";
+
+    const mcpClient = await createMCPClient({
+      transport: {
+        type: "http",
+        url: "<mcp_url>",
+        headers: { Authorization: "Bearer <session_token>" }
+      }
+    });
+
+    try {
+      const { text } = await generateText({
+        model: openai("gpt-5.6"),
+        prompt: "Summarize the last 5 emails in the user's inbox",
+        tools: await mcpClient.tools(),
+        stopWhen: stepCountIs(10)
+      });
+
+      console.log(text);
+    } finally {
+      await mcpClient.close();
+    }
+    ```
+    </Tab>
+
+    <Tab title="LangChain">
+    ```typescript
+    import { MultiServerMCPClient } from "@langchain/mcp-adapters";
+    import { createAgent } from "langchain";
+
+    const client = new MultiServerMCPClient({
+      mcpServers: {
+        nango: {
+          transport: "http",
+          url: "<mcp_url>",
+          headers: { Authorization: "Bearer <session_token>" }
+        }
+      }
+    });
+
+    const agent = createAgent({
+      model: "openai:gpt-5.6",
+      tools: await client.getTools()
+    });
+
+    const result = await agent.invoke({
+      messages: [{ role: "user", content: "Summarize the last 5 emails in the user's inbox" }]
+    });
+
+    console.log(result.messages.at(-1)?.content);
+    ```
+    </Tab>
+
+    <Tab title="Mastra">
+    ```typescript
+    import { openai } from "@ai-sdk/openai";
+    import { Agent } from "@mastra/core/agent";
+    import { MCPClient } from "@mastra/mcp";
+
+    const mcp = new MCPClient({
+      id: "nango-session",
+      servers: {
+        nango: {
+          url: new URL("<mcp_url>"),
+          requestInit: {
+            headers: { Authorization: "Bearer <session_token>" }
+          }
+        }
+      }
+    });
+
+    const agent = new Agent({
+      name: "Integrations agent",
+      instructions: "Use the Nango tools to complete the user's request.",
+      model: openai("gpt-5.6"),
+      tools: await mcp.getTools()
+    });
+
+    const response = await agent.generate("Summarize the last 5 emails in the user's inbox");
+
+    console.log(response.text);
+    ```
+
+    Give each session's client a distinct `id` if you create one per request.
+    </Tab>
+  </Tabs>
+
+  Your agent can now use every tool the session exposes.
+  </Step>
+</Steps>
+
+## Session basics
+
+### Creating a session
+
+Set the tenant, toolset, and session lifetime when you create a session.
+
+```jsonc
+{
+  "tenant": {
+    "connections": {  // Provide tags, pinned connections, or both
+      "any": [
+        { "tags": { "organization_id": "acme" } }
+      ],
+      "pinned": [
+        { "integration_id": "notion", "connection_id": "882386f9-efae-48aa-bea1-58a4f6fbc2ff" }
+      ]
+    }
+  },
+
+  "toolset": {  // Defaults to integrations with tenant connections
+    "notion": { "allow": { "tools": ["read_doc", "upsert_doc"] } },
+    "slack": "*"
+  },
+
+  "pinned_tools": {  // Defaults to no pinned tools
+    "notion": ["read_doc"]
+  },
+
+  "meta_tools": {
+    "nango_tool_search": true,
+    "nango_execute": true,
+    "nango_proxy": false
+  },
+
+  "expires_in": "1h" // Defaults to 15d. Range: 60s to 15d.
+}
+```
+
+See [Tenant](/guides/agent-sessions/tenant), [Toolsets & tools](/guides/agent-sessions/toolsets), and [Meta tools](/guides/agent-sessions/meta-tools) for configuration options.
+
+Session creation fails if the tenant [matches multiple connections for an integration without a pin](/guides/agent-sessions/tenant#resolving-ambiguity), or if the toolset names an unknown integration or tool.
+
+Nango returns a `session_id` and a scoped `session_token`. Treat the token as a secret and set the shortest lifetime your agent needs.
+
+### Session MCP server
+
+Connect to the session's `mcp_url` over Streamable HTTP with `session_token` as the bearer token.
+
+`tools/list` returns enabled meta tools and pinned tools, 50 per page. Pass `nextCursor` to fetch the next page. Call pinned tools by name and put their arguments in `input`. The agent can find unpinned tools with [`nango_tool_search`](/guides/agent-sessions/meta-tools#nango_tool_search) and call them with [`nango_execute`](/guides/agent-sessions/meta-tools#nango_execute).
+
+### Tool changes
+
+Tool availability and schemas [can change during a session](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#capabilities), including for meta tools. Fetch tool definitions from the session's MCP server at runtime. Do not hardcode tool names or schemas.
+
+- If an error suggests a tool is unavailable or its schema may have changed, [refresh the tool definitions](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching#time-to-live-ttl-field) before retrying.
+- [Pass tool errors to the model](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#error-handling) so it can adjust the call.
+
+### Terminating a session
+
+Sessions expire after `expires_in`. Create a new session if you need more time. To end a session early, call `DELETE /sessions/{session_id}`.
+
+```bash
+curl --request DELETE \
+  --url 'https://api.nango.dev/sessions/0f4a...' \
+  --header 'Authorization: Bearer <NANGO-API-KEY>'
+```
+
+Requires an API key with the `environment:agent_sessions:write` scope, the same one session creation uses.
+
+```json
+{
+  "data": {
+    "session_id": "0f4a...",
+    "ended_at": "2026-09-15T10:00:00.000Z",
+    "reason": "terminated"
+  }
+}
+```
+
+Termination revokes the session token. New MCP requests return `401`, and calls already in progress can finish. Tool results the session [stored](/guides/agent-sessions/meta-tools#nango_query_result) are deleted.
+
+Repeating the request returns the original `ended_at` and `reason`. An unknown session or a session in another environment returns `404`.
+
+## Go deeper
+
+<CardGroup cols={3}>
+  <Card title="Tenant" icon="users" href="/guides/agent-sessions/tenant">
+    Select the connections a session uses to decide whose accounts the agent can act on.
+  </Card>
+  <Card title="Toolsets & tools" icon="toolbox" href="/guides/agent-sessions/toolsets">
+    Control what the agent can do by choosing which integrations and tools it can use.
+  </Card>
+  <Card title="Meta tools" icon="wand-magic-sparkles" href="/guides/agent-sessions/meta-tools">
+    Let the agent find and run tools on demand and help users connect integrations when needed.
+  </Card>
+</CardGroup>

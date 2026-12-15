@@ -13,8 +13,8 @@ import {
     resolveProxyBaseUrlOverrideDenylistForRunner
 } from './denylist.js';
 import { findOutboundUrlError, OutboundUrlError } from './errors.js';
-import { classifyBlockedIp } from './ip.js';
-import { resolvePolicyForOAuth, resolvePolicyForRunnerSync, resolvePolicyForServer } from './policy.js';
+import { classifyBlockedIp, ipv4ExceptCidrsForNetworkPolicy } from './ip.js';
+import { DEFAULT_OUTBOUND_URL_POLICY, resolvePolicyForMcp, resolvePolicyForOAuth, resolvePolicyForRunnerSync, resolvePolicyForServer } from './policy.js';
 import { absoluteUrlFromRedirectRequestOptions, createRedirectValidator } from './redirect.js';
 import { isBaseUrlOverrideDeniedByPolicy, validateOutboundUrlAsync, validateOutboundUrlSync } from './validate.js';
 
@@ -94,6 +94,42 @@ describe('egress IP classification', () => {
         expect(classifyBlockedIp('::ffff:127.0.0.1')).toBe('loopback');
         expect(classifyBlockedIp('::ffff:169.254.169.254')).toBe('link_local');
         expect(classifyBlockedIp('2606:4700:4700::1111')).toBeNull();
+    });
+});
+
+describe('ipv4ExceptCidrsForNetworkPolicy', () => {
+    it('excepts metadata, link-local, RFC1918, and CGNAT for the default runner policy', () => {
+        expect(ipv4ExceptCidrsForNetworkPolicy(DEFAULT_OUTBOUND_URL_POLICY)).toEqual([
+            '10.0.0.0/8',
+            '100.64.0.0/10',
+            '127.0.0.1/32',
+            '169.254.0.0/16',
+            '169.254.169.254/32',
+            '172.16.0.0/12',
+            '192.168.0.0/16'
+        ]);
+    });
+
+    it('drops RFC1918 and CGNAT when blockPrivateIps is false', () => {
+        const cidrs = ipv4ExceptCidrsForNetworkPolicy({
+            ...DEFAULT_OUTBOUND_URL_POLICY,
+            blockPrivateIps: false
+        });
+        expect(cidrs).not.toContain('10.0.0.0/8');
+        expect(cidrs).not.toContain('172.16.0.0/12');
+        expect(cidrs).not.toContain('192.168.0.0/16');
+        expect(cidrs).not.toContain('100.64.0.0/10');
+        expect(cidrs).toContain('169.254.169.254/32');
+        expect(cidrs).toContain('169.254.0.0/16');
+    });
+
+    it('drops link-local when blockLinkLocal is false', () => {
+        const cidrs = ipv4ExceptCidrsForNetworkPolicy({
+            ...DEFAULT_OUTBOUND_URL_POLICY,
+            blockLinkLocal: false
+        });
+        expect(cidrs).not.toContain('169.254.0.0/16');
+        expect(cidrs).toContain('169.254.169.254/32');
     });
 });
 
@@ -207,6 +243,37 @@ describe('egress OAuth policy', () => {
         const policy = resolvePolicyForOAuth({ proxyBaseUrlOverrideDenylist: [] });
         expect(policy.denylist.has('169.254.169.254')).toBe(true);
         expect(policy.denylist.has('localhost')).toBe(true);
+    });
+});
+
+describe('egress MCP policy', () => {
+    it('only allows https and otherwise matches the OAuth policy', () => {
+        const policy = resolvePolicyForMcp({ proxyBaseUrlOverrideDenylist: [...DEFAULT_NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST] });
+        expect([...policy.allowedSchemes]).toEqual(['https:']);
+        expect(policy.blockPrivateIps).toBe(false);
+        expect(validateOutboundUrlSync('https://10.0.0.5/token', policy).ok).toBe(true);
+        expect(validateOutboundUrlSync('http://mcp.example.com/mcp', policy).ok).toBe(false);
+        expect(validateOutboundUrlSync('https://127.0.0.1/token', policy).ok).toBe(false);
+    });
+
+    it('applies the MCP overlay on top of the OAuth overlay', () => {
+        const policy = resolvePolicyForMcp({
+            proxyBaseUrlOverrideDenylist: [...DEFAULT_NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST],
+            outboundUrlPolicyOAuth: { maxRedirects: 2 },
+            outboundUrlPolicyMcp: { blockPrivateIps: true }
+        });
+        expect(policy.maxRedirects).toBe(2);
+        expect(policy.blockPrivateIps).toBe(true);
+        expect(validateOutboundUrlSync('https://10.0.0.5/token', policy).ok).toBe(false);
+    });
+
+    it('does not change the OAuth policy', () => {
+        const policy = resolvePolicyForOAuth({
+            proxyBaseUrlOverrideDenylist: [...DEFAULT_NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST],
+            outboundUrlPolicyMcp: { blockPrivateIps: true }
+        } as never);
+        expect(policy.blockPrivateIps).toBe(false);
+        expect(policy.allowedSchemes.has('http:')).toBe(true);
     });
 });
 
@@ -326,6 +393,14 @@ describe('egress safe lookup pinning', () => {
         vi.spyOn(dns, 'lookup').mockResolvedValue([{ address: '127.0.0.1', family: 4 }] as never);
         const lookupFn = createSafeHttpAgents(policy).httpsAgent.options.lookup!;
         await expect(lookupVia(lookupFn, 'rebind.example')).rejects.toThrow(OutboundUrlError);
+    });
+
+    it('supports DNS pinning for an HTTPS-only policy', async () => {
+        vi.spyOn(dns, 'lookup').mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+        const httpsOnly = { ...policy, allowedSchemes: new Set(['https:']) };
+        const lookupFn = createSafeHttpAgents(httpsOnly).httpsAgent.options.lookup!;
+
+        await expect(lookupVia(lookupFn, 'client.example.com')).resolves.toBe('8.8.8.8');
     });
 
     it('uses a single DNS lookup for pinning and reuses it within TTL', async () => {

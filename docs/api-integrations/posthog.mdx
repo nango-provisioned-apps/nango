@@ -16,13 +16,13 @@ Connect to PostHog with Nango and see data flow in 2 minutes.
     Go to [Connections](https://app.nango.dev/dev/connections) -> _Add Test Connection_ -> _Authorize_, then enter your **Subdomain** (e.g. `us` or `eu.i`) and **API Key**. Later, you'll let your users do the same directly from your app.
     </Step>
     <Step title="Call the PostHog API">
-    Let's make your first request to the PostHog API (get current user). Replace the placeholders below with your [secret key](https://app.nango.dev/dev/environment-settings), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
+    Let's make your first request to the PostHog API (get current user). Replace the placeholders below with your [Environment API key](/reference/backend/http-api/api-keys), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
     <Tabs>
         <Tab title="cURL">
 
             ```bash
             curl "https://api.nango.dev/proxy/api/users/@me" \
-              -H "Authorization: Bearer <NANGO-SECRET-KEY>" \
+              -H "Authorization: Bearer <NANGO-API-KEY>" \
               -H "Provider-Config-Key: <INTEGRATION-ID>" \
               -H "Connection-Id: <CONNECTION-ID>"
             ```
@@ -36,7 +36,7 @@ Connect to PostHog with Nango and see data flow in 2 minutes.
         ```typescript
         import { Nango } from '@nangohq/node';
 
-        const nango = new Nango({ secretKey: '<NANGO-SECRET-KEY>' });
+        const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
         const response = await nango.get({
             endpoint: '/api/users/@me',
@@ -49,15 +49,15 @@ Connect to PostHog with Nango and see data flow in 2 minutes.
         </Tab>
 
     </Tabs>
-    Or fetch credentials dynamically via the [Node SDK](/reference/sdks/node#get-a-connection-with-credentials) or [API](/reference/api/connection/get).
+    Or fetch credentials dynamically via the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
     ✅ You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
 
     <Step title="Implement Nango in your app">
-        Follow our [Auth implementation guide](/guides/primitives/auth) to integrate Nango in your app.
+        Follow our [Auth implementation guide](/guides/auth/overview) to integrate Nango in your app.
 
-        To obtain your own production credentials (subdomain and API key), follow the connect guide linked below.
+        To obtain your own credentials (subdomain and API key), follow the connect guide linked below.
     </Step>
 </Steps>
 
@@ -68,15 +68,22 @@ Nango-maintained guides for common use cases.
 - [How do I link my PostHog account?](/api-integrations/posthog/connect)  
   Connect your PostHog account using the Connect UI (subdomain and API key)
 
+- [How to set up webhooks with PostHog](/api-integrations/posthog/webhooks)  
+  Receive PostHog product analytics events and route them to the right connection
+
 <Note>
 **Subdomain:** Use the part of your PostHog URL after `https://` and before `.posthog.com` (e.g. `us`, `eu.i` for US/EU Cloud). PostHog enforces different [rate limits](https://posthog.com/docs/api#rate-limiting) per resource.
 </Note>
 
+<Note>
+Only need to send events, not read data? Use the [PostHog (Capture API)](/api-integrations/posthog-capture) integration instead — it authenticates with a public Project Token instead of a personal API key, and doesn't require a logged-in PostHog user (events still need a `distinct_id`).
+</Note>
+
 Official docs: [PostHog API documentation](https://posthog.com/docs/api)
 
-## 🧩 Pre-built syncs & actions for PostHog
+## 🧩 Pre-built syncs & tools for PostHog
 
-Enable them in your dashboard. Extend and customize to fit your needs.
+Explore Nango-provided tools in your dashboard. Extend and customize them to fit your needs.
 
 import PreBuiltUseCases from "/snippets/generated/posthog/PreBuiltUseCases.mdx"
 

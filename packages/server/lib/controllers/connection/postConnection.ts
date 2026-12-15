@@ -1,10 +1,12 @@
 import * as z from 'zod';
 
 import db from '@nangohq/database';
+import { getFlags } from '@nangohq/feature-flags';
 import { defaultOperationExpiration, logContextGetter } from '@nangohq/logs';
 import {
     buildTagsFromEndUser,
     configService,
+    ConnectionCreationCappedError,
     connectionService,
     EndUserMapper,
     getEncryptionManager,
@@ -19,6 +21,7 @@ import { connectionFullToPublicApi } from '../../formatters/connection.js';
 import {
     connectionCredentialsApiKeySchema,
     connectionCredentialsBasicSchema,
+    connectionCredentialsGithubAppOverrideSchema,
     connectionCredentialsGithubAppSchema,
     connectionCredentialsOauth1Schema,
     connectionCredentialsOauth2CCSchema,
@@ -28,11 +31,21 @@ import {
     endUserSchema,
     webhookUrlSchema
 } from '../../helpers/validation.js';
+import { noteConnectionUpsert } from '../../hooks/auditConnection.js';
 import { handleValidateConnectionFailure, validateConnection } from '../../hooks/connection/on/validate-connection.js';
-import { connectionCreated, connectionCreationStartCapCheck, connectionRefreshSuccess, testConnectionCredentials } from '../../hooks/hooks.js';
+import { connectionCreated, connectionRefreshSuccess, testConnectionCredentials } from '../../hooks/hooks.js';
 import { asyncWrapperWithEnvironment } from '../../utils/asyncWrapper.js';
 
-import type { AuthOperationType, ConnectionConfig, ConnectionUpsertResponse, EndUser, PostPublicConnection, ProviderGithubApp } from '@nangohq/types';
+import type {
+    AuthOperationType,
+    ConnectionConfig,
+    ConnectionUpsertResponse,
+    EndUser,
+    GithubAppConfigOverride,
+    PostPublicConnection,
+    ProviderGithubApp
+} from '@nangohq/types';
+import type { Response } from 'express';
 
 const schemaBody = z.strictObject({
     provider_config_key: z.string(),
@@ -84,7 +97,15 @@ const schemaBody = z.strictObject({
             .strictObject({
                 type: z.literal('APP')
             })
-            .extend(connectionCredentialsGithubAppSchema.shape),
+            .extend(connectionCredentialsGithubAppSchema.shape)
+            .extend(connectionCredentialsGithubAppOverrideSchema.shape)
+            .refine((creds) => (creds.private_key === undefined) === (creds.webhook_secret === undefined), {
+                message: 'private_key and webhook_secret must be provided together',
+                path: ['webhook_secret']
+            })
+            .transform(({ private_key, webhook_secret, ...rest }) =>
+                private_key !== undefined && webhook_secret !== undefined ? { ...rest, private_key, webhook_secret } : rest
+            ),
         z
             .strictObject({
                 type: z.literal('CUSTOM')
@@ -94,6 +115,18 @@ const schemaBody = z.strictObject({
     end_user: endUserSchema.optional(),
     tags: connectionTagsSchema.optional()
 });
+
+async function handleConnectionCreation<T>(res: Response, creation: Promise<T>): Promise<T | null> {
+    try {
+        return await creation;
+    } catch (err) {
+        if (err instanceof ConnectionCreationCappedError) {
+            res.status(err.status).send({ error: { code: 'resource_capped', message: err.message } });
+            return null;
+        }
+        throw err;
+    }
+}
 
 export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnection>(async (req, res) => {
     const emptyQuery = requireEmptyQuery(req);
@@ -108,7 +141,7 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
         return;
     }
 
-    const { environment, account, plan } = res.locals;
+    const { environment, account } = res.locals;
     const body: PostPublicConnection['Body'] = valBody.data;
     const webhookUrlOverride = body.webhook_url_override ?? null;
 
@@ -119,20 +152,6 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
     }
 
     const providerName = integration.provider;
-
-    if (plan) {
-        const isCapped = await connectionCreationStartCapCheck({
-            creationType: 'import',
-            team: account,
-            plan
-        });
-        if (isCapped.capped) {
-            res.status(400).send({
-                error: { code: 'resource_capped', message: 'Reached maximum number of allowed connections. Upgrade your plan to get rid of connection limits.' }
-            });
-            return;
-        }
-    }
 
     const provider = getProvider(providerName);
     if (!provider) {
@@ -184,17 +203,24 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
         case 'OAUTH2':
         case 'OAUTH2_CC':
         case 'OAUTH1': {
-            const [imported] = await connectionService.importOAuthConnection({
-                connectionId,
-                providerConfigKey: body.provider_config_key,
-                metadata: body.metadata || {},
-                environment,
-                connectionConfig: body.connection_config || {},
-                webhookUrlOverride,
-                parsedRawCredentials: { ...body.credentials, raw: body.credentials },
-                connectionCreatedHook: connCreatedHook,
-                tags: mergedTags
-            });
+            const creation = await handleConnectionCreation(
+                res,
+                connectionService.importOAuthConnection({
+                    connectionId,
+                    providerConfigKey: body.provider_config_key,
+                    metadata: body.metadata || {},
+                    environment,
+                    connectionConfig: body.connection_config || {},
+                    webhookUrlOverride,
+                    parsedRawCredentials: { ...body.credentials, raw: body.credentials },
+                    connectionCreatedHook: connCreatedHook,
+                    tags: mergedTags
+                })
+            );
+            if (!creation) {
+                return;
+            }
+            const [imported] = creation;
 
             if (imported) {
                 updatedConnection = imported;
@@ -224,17 +250,24 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
                 return;
             }
 
-            const [imported] = await connectionService.importApiAuthConnection({
-                connectionId,
-                providerConfigKey: body.provider_config_key,
-                metadata: body.metadata || {},
-                environment,
-                credentials: body.credentials,
-                connectionConfig,
-                webhookUrlOverride,
-                connectionCreatedHook: connCreatedHook,
-                tags: mergedTags
-            });
+            const creation = await handleConnectionCreation(
+                res,
+                connectionService.importApiAuthConnection({
+                    connectionId,
+                    providerConfigKey: body.provider_config_key,
+                    metadata: body.metadata || {},
+                    environment,
+                    credentials: body.credentials,
+                    connectionConfig,
+                    webhookUrlOverride,
+                    connectionCreatedHook: connCreatedHook,
+                    tags: mergedTags
+                })
+            );
+            if (!creation) {
+                return;
+            }
+            const [imported] = creation;
 
             if (imported) {
                 updatedConnection = imported;
@@ -247,10 +280,27 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
                 installation_id: body.credentials.installation_id
             };
 
+            let configOverride: GithubAppConfigOverride | undefined;
+            if (body.credentials.private_key !== undefined && body.credentials.webhook_secret !== undefined) {
+                if (!(await getFlags().isGithubAppConnectionCredentialsEnabled())) {
+                    void logCtx.error('Connection-level GitHub App credentials are not enabled', { providerConfigKey: body.provider_config_key });
+                    await logCtx.failed();
+                    res.status(400).send({
+                        error: { code: 'invalid_body', message: 'Connection-level GitHub App credentials are not enabled for this account' }
+                    });
+                    return;
+                }
+                configOverride = {
+                    private_key: Buffer.from(body.credentials.private_key).toString('base64'),
+                    webhook_secret: body.credentials.webhook_secret
+                };
+            }
+
             const credentialsRes = await githubAppClient.createCredentials({
                 provider: provider as ProviderGithubApp,
                 integration,
-                connectionConfig
+                connectionConfig,
+                configOverride
             });
             if (credentialsRes.isErr()) {
                 void logCtx.error('GitHub App credentials creation failed (APP)', {
@@ -262,16 +312,24 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
                 return;
             }
 
-            const [imported] = await connectionService.upsertConnection({
-                connectionId,
-                providerConfigKey: body.provider_config_key,
-                parsedRawCredentials: credentialsRes.value,
-                connectionConfig: body.connection_config || {},
-                webhookUrlOverride,
-                environmentId: environment.id,
-                metadata: body.metadata || {},
-                tags: mergedTags
-            });
+            const creation = await handleConnectionCreation(
+                res,
+                connectionService.upsertConnection({
+                    connectionId,
+                    providerConfigKey: body.provider_config_key,
+                    parsedRawCredentials: credentialsRes.value,
+                    // Webhook lookup and dispatch of connection-level apps rely on these
+                    connectionConfig: configOverride ? { ...body.connection_config, ...connectionConfig } : body.connection_config || {},
+                    webhookUrlOverride,
+                    environmentId: environment.id,
+                    metadata: body.metadata || {},
+                    tags: mergedTags
+                })
+            );
+            if (!creation) {
+                return;
+            }
+            const [imported] = creation;
 
             if (imported) {
                 updatedConnection = imported;
@@ -301,16 +359,23 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
                 return;
             }
 
-            const [imported] = await connectionService.upsertConnection({
-                connectionId,
-                providerConfigKey: body.provider_config_key,
-                parsedRawCredentials: credentialsRes.value,
-                connectionConfig: body.connection_config || {},
-                webhookUrlOverride,
-                environmentId: environment.id,
-                metadata: body.metadata || {},
-                tags: mergedTags
-            });
+            const creation = await handleConnectionCreation(
+                res,
+                connectionService.upsertConnection({
+                    connectionId,
+                    providerConfigKey: body.provider_config_key,
+                    parsedRawCredentials: credentialsRes.value,
+                    connectionConfig: body.connection_config || {},
+                    webhookUrlOverride,
+                    environmentId: environment.id,
+                    metadata: body.metadata || {},
+                    tags: mergedTags
+                })
+            );
+            if (!creation) {
+                return;
+            }
+            const [imported] = creation;
 
             if (imported) {
                 updatedConnection = imported;
@@ -348,21 +413,28 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
                 return;
             }
 
-            const [imported] = await connectionService.upsertAuthConnection({
-                connectionId,
-                providerConfigKey: body.provider_config_key,
-                credentials: body.credentials,
-                connectionConfig: {
-                    ...body.connection_config,
-                    oauth_client_id: integration.oauth_client_id,
-                    oauth_client_secret: integration.oauth_client_secret
-                },
-                webhookUrlOverride,
-                metadata: body.metadata || {},
-                config: integration,
-                environment,
-                tags: mergedTags
-            });
+            const creation = await handleConnectionCreation(
+                res,
+                connectionService.upsertAuthConnection({
+                    connectionId,
+                    providerConfigKey: body.provider_config_key,
+                    credentials: body.credentials,
+                    connectionConfig: {
+                        ...body.connection_config,
+                        oauth_client_id: integration.oauth_client_id,
+                        oauth_client_secret: integration.oauth_client_secret
+                    },
+                    webhookUrlOverride,
+                    metadata: body.metadata || {},
+                    config: integration,
+                    environment,
+                    tags: mergedTags
+                })
+            );
+            if (!creation) {
+                return;
+            }
+            const [imported] = creation;
 
             if (imported) {
                 updatedConnection = imported;
@@ -371,15 +443,22 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
             break;
         }
         case 'NONE': {
-            const [imported] = await connectionService.upsertUnauthConnection({
-                connectionId,
-                providerConfigKey: body.provider_config_key,
-                environment,
-                metadata: body.metadata || {},
-                connectionConfig: body.connection_config || {},
-                webhookUrlOverride,
-                tags: mergedTags
-            });
+            const creation = await handleConnectionCreation(
+                res,
+                connectionService.upsertUnauthConnection({
+                    connectionId,
+                    providerConfigKey: body.provider_config_key,
+                    environment,
+                    metadata: body.metadata || {},
+                    connectionConfig: body.connection_config || {},
+                    webhookUrlOverride,
+                    tags: mergedTags
+                })
+            );
+            if (!creation) {
+                return;
+            }
+            const [imported] = creation;
 
             if (imported) {
                 updatedConnection = imported;
@@ -406,6 +485,7 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
         connection: updatedConnection.connection,
         config: integration,
         account,
+        environment,
         logCtx
     });
 
@@ -433,6 +513,15 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
         });
         return;
     }
+
+    noteConnectionUpsert(req, {
+        operation: updatedConnection.operation as unknown as AuthOperationType,
+        connectionId: updatedConnection.connection.connection_id,
+        providerConfigKey: body.provider_config_key,
+        account: { id: account.id, uuid: account.uuid },
+        environment: { uuid: environment.uuid, name: environment.name },
+        endUser: undefined
+    });
 
     if (updatedConnection.operation === 'override') {
         await connectionRefreshSuccess({ connection: updatedConnection.connection, config: integration });
@@ -476,6 +565,7 @@ export const postPublicConnection = asyncWrapperWithEnvironment<PostPublicConnec
     res.status(201).send(
         connectionFullToPublicApi({
             data: connection,
+            credentials: connection.credentials,
             provider: providerName,
             activeLog: [],
             endUser: endUser ? EndUserMapper.to(endUser) : null,

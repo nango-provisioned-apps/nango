@@ -6,6 +6,7 @@ import configService from '../config.service.js';
 import connectionService from '../connection.service.js';
 import { refreshOrTestCredentials } from '../connections/credentials/refresh.js';
 import environmentService from '../environment.service.js';
+import { getServerOutboundUrlPolicy } from '../proxy/outbound-policy.js';
 import { ProxyRequest } from '../proxy/request.js';
 import { getProxyConfiguration } from '../proxy/utils.js';
 
@@ -13,7 +14,7 @@ import type { ServiceResponse } from '../../models/Generic.js';
 import type { Config } from '../../models/Provider.js';
 import type { NangoError } from '../../utils/error.js';
 import type { LogContextGetter } from '@nangohq/logs';
-import type { ConnectionJobs, DBConnection, DBConnectionDecrypted, DBEnvironment, DBSlackNotification, DBTeam } from '@nangohq/types';
+import type { ConnectionJobs, DBConnection, DBConnectionDecrypted, DBSlackNotification, DBTeam, EnvironmentWithoutSecrets } from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
 
 const logger = getLogger('SlackService');
@@ -127,7 +128,7 @@ export class SlackService {
         originalActivityLogId
     }: {
         account: DBTeam;
-        environment: DBEnvironment;
+        environment: EnvironmentWithoutSecrets;
         connection: ConnectionJobs;
         name: string;
         type: string;
@@ -565,7 +566,7 @@ export class SlackService {
         lookupError = null
     }: {
         account: DBTeam;
-        environment: DBEnvironment;
+        environment: EnvironmentWithoutSecrets;
         type: string;
         name: string;
         connection: ConnectionJobs;
@@ -697,6 +698,8 @@ export class SlackService {
             const proxy = new ProxyRequest({
                 logger: () => {},
                 proxyConfig: proxyConfig.value,
+                outboundPolicy: getServerOutboundUrlPolicy(),
+                maxWaitMs: Infinity,
                 getConnection: () => slackConnection,
                 getIntegrationConfig: () => ({
                     oauth_client_id: integration.oauth_client_id,
@@ -770,6 +773,8 @@ export class SlackService {
             const proxy = new ProxyRequest({
                 logger: () => {},
                 proxyConfig: proxyConfig.value,
+                outboundPolicy: getServerOutboundUrlPolicy(),
+                maxWaitMs: Infinity,
                 getConnection: () => slackConnection,
                 getIntegrationConfig: () => ({
                     oauth_client_id: integration.oauth_client_id,

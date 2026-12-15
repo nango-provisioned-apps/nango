@@ -37,9 +37,15 @@ export type ResDefaultErrors =
     | ApiError<'invalid_cli_version'>
     | ApiError<'invalid_permissions'>
     | ApiError<'invalid_connect_session_token_format'>
-    | ApiError<'request_too_large'>;
+    | ApiError<'request_too_large'>
+    | ApiError<'invalid_uri'>
+    | ApiError<'invalid_json'>
+    | ApiError<'too_many_request'>
+    | ApiError<'missing_environment'>
+    | ApiError<'invalid_secret_key_format'>
+    | ApiError<'plan_not_found'>;
 
-export type EndpointMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+export type EndpointMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'PROPFIND' | 'REPORT';
 /**
  * API Request/Response type
  */

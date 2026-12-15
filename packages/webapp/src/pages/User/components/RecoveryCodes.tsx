@@ -5,6 +5,7 @@ import { Button } from '@nangohq/design-system';
 
 import { useToast } from '@/hooks/useToast';
 import { track } from '@/utils/analytics';
+import { downloadBlob } from '@/utils/download';
 
 export const RecoveryCodes: React.FC<{ codes: string[]; context: 'enroll' | 'regenerate' }> = ({ codes, context }) => {
     const { toast } = useToast();
@@ -22,21 +23,15 @@ export const RecoveryCodes: React.FC<{ codes: string[]; context: 'enroll' | 'reg
         try {
             await navigator.clipboard.writeText(codes.join('\n'));
             setCopied(true);
-            track('web:2fa:recovery_codes_copied', { context });
+            track('auth:copy_button_click', { copied_item: 'recovery_codes', flow: context });
         } catch {
             toast({ title: 'Could not copy to clipboard. Copy the codes manually.', variant: 'error' });
         }
     };
 
     const downloadAll = () => {
-        const blob = new Blob([codes.join('\n')], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'nango-recovery-codes.txt';
-        link.click();
-        URL.revokeObjectURL(url);
-        track('web:2fa:recovery_codes_downloaded', { context });
+        downloadBlob(new Blob([codes.join('\n')], { type: 'text/plain' }), 'nango-recovery-codes.txt');
+        track('auth:download_button_click', { flow: context });
     };
 
     return (

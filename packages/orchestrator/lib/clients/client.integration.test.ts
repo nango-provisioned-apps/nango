@@ -1,6 +1,7 @@
 import getPort from 'get-port';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { InMemorySlidingWindowRateLimiter } from '@nangohq/kvstore';
 import { getTestDbClient, Scheduler } from '@nangohq/scheduler';
 import { nanoid } from '@nangohq/utils';
 
@@ -19,9 +20,10 @@ const scheduler = new Scheduler({
     on: eventsHandler.onCallbacks,
     onError: () => {}
 });
+const immediateRateLimiter = new InMemorySlidingWindowRateLimiter({ keyPrefix: 'orchestrator-client-test', limit: 1_000_000, windowMs: 60_000 });
 
 describe('OrchestratorClient', async () => {
-    const server = getServer(scheduler, eventsHandler);
+    const server = getServer(scheduler, eventsHandler, immediateRateLimiter);
     const port = await getPort();
     const client = new OrchestratorClient({ baseUrl: `http://localhost:${port}` });
 
@@ -32,6 +34,7 @@ describe('OrchestratorClient', async () => {
 
     afterAll(async () => {
         scheduler.stop();
+        await immediateRateLimiter.destroy();
         await dbClient.clearDatabase();
         await dbClient.destroy();
     });
@@ -50,7 +53,6 @@ describe('OrchestratorClient', async () => {
                     type: 'sync',
                     syncId: 'sync-a',
                     syncName: nanoid(),
-                    syncJobId: 5678,
                     connection: {
                         id: 123,
                         connection_id: 'C',
@@ -76,7 +78,6 @@ describe('OrchestratorClient', async () => {
                     type: 'sync',
                     syncId: 'sync-a',
                     syncName: nanoid(),
-                    syncJobId: 5678,
                     connection: {
                         id: 123,
                         connection_id: 'C',
@@ -104,7 +105,6 @@ describe('OrchestratorClient', async () => {
                     type: 'sync',
                     syncId: 'sync-a',
                     syncName: nanoid(),
-                    syncJobId: 5678,
                     connection: {
                         id: 123,
                         connection_id: 'C',
@@ -121,6 +121,37 @@ describe('OrchestratorClient', async () => {
             const deleted = await client.deleteSync({ scheduleName });
             expect(deleted.isOk(), `pausing failed ${JSON.stringify(deleted)}`).toBe(true);
         });
+        it('should stay paused when unpauseSync is called with preserveIfPaused', async () => {
+            const scheduleName = nanoid();
+            await client.recurring({
+                name: scheduleName,
+                state: 'STARTED',
+                startsAt: new Date(),
+                frequencyMs: 300_000,
+                group: { key: nanoid(), maxConcurrency: 0 },
+                retry: { max: 0 },
+                timeoutSettingsInSecs: { createdToStarted: 30, startedToCompleted: 30, heartbeat: 60 },
+                args: {
+                    type: 'sync',
+                    syncId: 'sync-a',
+                    syncName: nanoid(),
+                    connection: {
+                        id: 123,
+                        connection_id: 'C',
+                        provider_config_key: 'P',
+                        environment_id: 456
+                    },
+                    debug: false
+                }
+            });
+            await client.pauseSync({ scheduleName });
+
+            const unpaused = await client.unpauseSync({ scheduleName, preserveIfPaused: true });
+            expect(unpaused.isOk(), `unpausing failed ${JSON.stringify(unpaused)}`).toBe(true);
+
+            const [schedule] = (await client.searchSchedules({ scheduleNames: [scheduleName], limit: 1 })).unwrap();
+            expect(schedule?.state).toBe('PAUSED');
+        });
         it('should be searchable', async () => {
             const name = nanoid();
             await client.recurring({
@@ -135,7 +166,6 @@ describe('OrchestratorClient', async () => {
                     type: 'sync',
                     syncId: 'sync-a',
                     syncName: nanoid(),
-                    syncJobId: 5678,
                     connection: {
                         id: 123,
                         connection_id: 'C',
@@ -197,6 +227,33 @@ describe('OrchestratorClient', async () => {
                 expect(duplicate.error.payload).toEqual({});
             }
         });
+
+        it('should return the task that holds the debounce key instead of creating a new one', async () => {
+            const groupKey = nanoid();
+            const debounce = { key: nanoid(), ttlMs: 60_000 };
+            const request = () => ({
+                name: nanoid(),
+                group: { key: groupKey, maxConcurrency: 0 },
+                retry: { count: 0, max: 0 },
+                timeoutSettingsInSecs: { createdToStarted: 30, startedToCompleted: 30, heartbeat: 60 },
+                debounce,
+                args: {
+                    type: 'action' as const,
+                    actionName: nanoid(),
+                    connection: { id: 123, connection_id: 'C', provider_config_key: 'P', environment_id: 456 },
+                    activityLogId: '789',
+                    input: { foo: 'bar' }
+                }
+            });
+
+            const first = (await client.immediate(request())).unwrap();
+            const second = (await client.immediate(request())).unwrap();
+
+            expect(first.debounced).toBe(false);
+            expect(second).toStrictEqual({ taskId: first.taskId, retryKey: first.retryKey, debounced: true });
+            const tasks = (await scheduler.searchTasks({ groupKey })).unwrap();
+            expect(tasks.map((task) => task.id)).toStrictEqual([first.taskId]);
+        });
     });
 
     describe('executeAction', () => {
@@ -227,7 +284,54 @@ describe('OrchestratorClient', async () => {
                         async: false
                     }
                 });
-                expect(res.unwrap()).toEqual(output);
+                expect(res.unwrap()).toStrictEqual({ output, debounced: false, completedAt: expect.any(String) });
+            } finally {
+                processor.stop();
+            }
+        });
+        it.each([
+            { outcome: 'output', succeeds: true },
+            { outcome: 'error', succeeds: false }
+        ])('should return the $outcome of the first call when the debounce key was already used', async ({ succeeds }) => {
+            const groupKey = nanoid();
+            const debounce = { key: nanoid(), ttlMs: 60_000 };
+            const result = { count: 9 };
+            const processed = new Set<string>();
+            const processor = new MockProcessor({
+                groupKey,
+                process: async (task) => {
+                    processed.add(task.id);
+                    await (succeeds ? scheduler.succeed({ taskId: task.id, output: result }) : scheduler.fail({ taskId: task.id, error: result }));
+                }
+            });
+            const execute = () =>
+                client.executeAction({
+                    name: nanoid(),
+                    group: { key: groupKey, maxConcurrency: 0 },
+                    debounce,
+                    args: {
+                        actionName: 'Action',
+                        connection: { id: 1234, connection_id: 'C', provider_config_key: 'P', environment_id: 5678 },
+                        activityLogId: '9876',
+                        input: { foo: 'bar' },
+                        async: false
+                    }
+                });
+            try {
+                const first = await execute();
+                const second = await execute();
+
+                if (succeeds) {
+                    const { completedAt } = first.unwrap();
+                    expect(first.unwrap()).toStrictEqual({ output: result, debounced: false, completedAt: expect.any(String) });
+                    expect(second.unwrap()).toStrictEqual({ output: result, debounced: true, completedAt });
+                } else {
+                    const completedAt = first.isErr() && first.error.completedAt;
+                    expect(first.isErr() && first.error).toMatchObject({ name: 'task_failed_error', payload: result, debounced: false });
+                    expect(completedAt).toEqual(expect.any(String));
+                    expect(second.isErr() && second.error).toMatchObject({ name: 'task_failed_error', payload: result, debounced: true, completedAt });
+                }
+                expect(processed.size).toBe(1);
             } finally {
                 processor.stop();
             }
@@ -411,6 +515,55 @@ describe('OrchestratorClient', async () => {
             }
         });
     });
+    describe('executeFunctionBatch', () => {
+        it('should schedule a batch of asynchronous functions in a single call', async () => {
+            const groupKey = nanoid();
+            const batchSize = 5;
+            const propsList = Array.from({ length: batchSize }, () => ({
+                name: nanoid(),
+                group: { key: groupKey, maxConcurrency: 0 },
+                retry: { count: 0, max: 0 },
+                ownerKey: 'environment:1',
+                args: {
+                    functionUuid: '11111111-1111-4111-8111-111111111111',
+                    connection: { id: 1, connection_id: 'C', provider_config_key: 'P', environment_id: 1 },
+                    activityLogId: 'a',
+                    trigger: {
+                        kind: 'http' as const,
+                        input: { issue: 123 },
+                        request: {
+                            method: 'POST' as const,
+                            path: '/webhook',
+                            headers: {},
+                            query: {},
+                            body: { issue: 123 }
+                        },
+                        subscriptions: ['issues'],
+                        connection: { connectionId: 'C', integrationId: 'P' }
+                    },
+                    async: true as const
+                }
+            }));
+
+            const res = await client.executeFunctionBatch(propsList);
+            expect(res.isOk()).toBe(true);
+            if (res.isOk()) {
+                expect(res.value).toHaveLength(batchSize);
+                for (const entry of res.value) {
+                    expect(entry.isOk()).toBe(true);
+                }
+            }
+
+            const tasks = (await client.dequeue({ groupKeyPattern: groupKey, limit: batchSize, longPolling: false })).unwrap();
+            expect(tasks).toHaveLength(batchSize);
+            for (const task of tasks) {
+                expect(task.isFunction()).toBe(true);
+                if (task.isFunction()) {
+                    expect(task.trigger).toMatchObject({ kind: 'http', subscriptions: ['issues'] });
+                }
+            }
+        });
+    });
     describe('succeed', () => {
         it('should support big output', async () => {
             const groupKey = nanoid();
@@ -466,16 +619,16 @@ describe('OrchestratorClient', async () => {
         });
     });
     describe('getRetryOutput', () => {
-        it('should return null if retryKey does not exist', async () => {
+        it('should return not_found if retryKey does not exist', async () => {
             const res = (
                 await client.getOutput({
                     retryKey: '00000000-0000-0000-0000-000000000000',
                     ownerKey: 'does-not-exist'
                 })
             ).unwrap();
-            expect(res).toBe(null);
+            expect(res).toEqual({ state: 'not_found' });
         });
-        it('should return null if owner key does not match', async () => {
+        it('should return not_found if owner key does not match', async () => {
             const groupKey = nanoid();
             const ownerKey = nanoid();
             const expectedOutput = { count: 9 };
@@ -498,10 +651,21 @@ describe('OrchestratorClient', async () => {
                 }
 
                 const output = (await client.getOutput({ retryKey, ownerKey: 'another-owner' })).unwrap();
-                expect(output).toEqual(null);
+                expect(output).toEqual({ state: 'not_found' });
             } finally {
                 processor.stop();
             }
+        });
+        it('should return in_progress if the task has not terminated', async () => {
+            const groupKey = nanoid();
+            const ownerKey = nanoid();
+
+            const task = await immediateAction(client, { groupKey, ownerKey });
+            const retryKey = task.unwrap().retryKey;
+            expect(retryKey).not.toBeNull();
+
+            const output = (await client.getOutput({ retryKey, ownerKey })).unwrap();
+            expect(output).toEqual({ state: 'in_progress' });
         });
         it('should return the output of successful task (no retry)', async () => {
             const groupKey = nanoid();
@@ -526,7 +690,34 @@ describe('OrchestratorClient', async () => {
                 }
 
                 const output = (await client.getOutput({ retryKey, ownerKey })).unwrap();
-                expect(output).toEqual(expectedOutput);
+                expect(output).toEqual({ state: 'done', output: expectedOutput });
+            } finally {
+                processor.stop();
+            }
+        });
+        it('should return a null output as a completed task', async () => {
+            const groupKey = nanoid();
+            const ownerKey = nanoid();
+            let processed = false;
+
+            const processor = new MockProcessor({
+                groupKey,
+                process: async (task) => {
+                    await scheduler.succeed({ taskId: task.id, output: null });
+                    processed = true;
+                }
+            });
+            try {
+                const task = await immediateAction(client, { groupKey, ownerKey });
+                const retryKey = task.unwrap().retryKey;
+                expect(retryKey).not.toBeNull();
+
+                while (!processed) {
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+
+                const output = (await client.getOutput({ retryKey, ownerKey })).unwrap();
+                expect(output).toEqual({ state: 'done', output: null });
             } finally {
                 processor.stop();
             }
@@ -559,7 +750,7 @@ describe('OrchestratorClient', async () => {
                 }
 
                 const output = (await client.getOutput({ retryKey, ownerKey })).unwrap();
-                expect(output).toEqual(expectedOutput);
+                expect(output).toEqual({ state: 'done', output: expectedOutput });
             } finally {
                 processor.stop();
             }

@@ -1,7 +1,7 @@
-import { Ellipsis, ExternalLink, TriangleAlert } from 'lucide-react';
+import { ArrowUpRight, Ellipsis, ExternalLink, Trash2, TriangleAlert, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 
-import { permissions } from '@nangohq/authz';
 import {
     Badge,
     Button,
@@ -9,26 +9,31 @@ import {
     DialogBody,
     DialogClose,
     DialogContent,
+    DialogDescription,
     DialogFooter,
     DialogHeader,
     DialogTitle,
+    Field,
+    FieldLabel,
     IconButton,
-    Input
+    Input,
+    LinkButton
 } from '@nangohq/design-system';
 
+import { DocsIconLink } from '@/components/patterns/DocsIconLink';
 import { PermissionGate } from '@/components/patterns/PermissionGate';
-import { ButtonLink } from '@/components/ui/ButtonLink';
 import { Dot } from '@/components/ui/Dot';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/DropdownMenu';
+import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from '@/components/ui/Popover';
 import { StatusWithIcon } from '@/components/ui/StatusWithIcon';
-import { StyledLink } from '@/components/ui/StyledLink';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/Table';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import { useDeleteInvite } from '@/hooks/useInvite';
 import { usePermissions } from '@/hooks/usePermissions';
-import { planHasRbac, useApiGetCurrentPlan } from '@/hooks/usePlan';
+import { planHasRbac, SELF_HOSTED_UPGRADE_URL, useApiGetCurrentPlan } from '@/hooks/usePlan';
 import { useToast } from '@/hooks/useToast';
 import { useUser } from '@/hooks/useUser';
+import { globalEnv } from '@/utils/env';
 import { useDeleteTeamUser, usePatchTeamUser, useTeam } from '../../../hooks/useTeam';
 import { useStore } from '../../../store';
 import { RoleSelect } from './RoleSelect';
@@ -62,17 +67,27 @@ const EditRoleDialog: React.FC<{ user: ApiUser; onClose: () => void }> = ({ user
             <DialogContent>
                 <DialogHeader>
                     <DialogTitle>Edit role</DialogTitle>
+                    <DialogDescription>
+                        Manage access level and permissions.{' '}
+                        <LinkButton asChild tone="neutral" size="lg">
+                            <a href="https://nango.dev/docs/guides/platform/security#team-and-roles" target="_blank" rel="noopener noreferrer">
+                                Learn more
+                                <ExternalLink />
+                            </a>
+                        </LinkButton>
+                    </DialogDescription>
                 </DialogHeader>
 
                 <DialogBody>
                     <div className="flex flex-col gap-4">
-                        <div className="flex items-center gap-2">
-                            <Input type="email" value={user.email} disabled className="flex-1" />
-                            <RoleSelect value={role} onChange={setRole} hasRBAC={hasRBAC} />
-                        </div>
-                        <StyledLink to="https://nango.dev/docs/guides/platform/security#team-and-roles" type="external" icon>
-                            Learn more about roles and permissions
-                        </StyledLink>
+                        <Field>
+                            <FieldLabel htmlFor="edit-role-email">Email address</FieldLabel>
+                            <Input id="edit-role-email" type="email" value={user.email} disabled />
+                        </Field>
+                        <Field>
+                            <FieldLabel>Role</FieldLabel>
+                            <RoleSelect value={role} onChange={setRole} hasRBAC={hasRBAC} triggerClassName="w-full" />
+                        </Field>
                     </div>
                 </DialogBody>
                 <DialogFooter>
@@ -82,7 +97,7 @@ const EditRoleDialog: React.FC<{ user: ApiUser; onClose: () => void }> = ({ user
                         </Button>
                     </DialogClose>
                     <Button variant="primary" size="sm" onClick={onSubmit} loading={isPending}>
-                        Save
+                        Save changes
                     </Button>
                 </DialogFooter>
             </DialogContent>
@@ -104,8 +119,6 @@ export const TeamMembers: React.FC = () => {
 
     const [editingUser, setEditingUser] = useState<ApiUser | null>(null);
 
-    const mfaFeatureEnabled = data?.data.mfaFeatureEnabled ?? false;
-
     const allUsers: ((ApiTeamUser & { is_invitation: false }) | (ApiInvitation & { is_invitation: true }))[] = useMemo(
         () =>
             [
@@ -116,7 +129,7 @@ export const TeamMembers: React.FC = () => {
     );
 
     const { can } = usePermissions();
-    const canManageTeam = can(permissions.canManageTeam);
+    const canManageTeam = can('account:team:update');
 
     const onRemoveUser = async (user: ApiUser) => {
         try {
@@ -147,12 +160,13 @@ export const TeamMembers: React.FC = () => {
                         <TableHead>
                             <div className="inline-flex items-center gap-0.5">
                                 <span>Role</span>
-                                <ButtonLink to="https://nango.dev/docs/guides/platform/security#team-and-roles" size="2xs" variant="ghost" target="_blank">
-                                    <ExternalLink className="size-3" />
-                                </ButtonLink>
+                                <DocsIconLink
+                                    href="https://nango.dev/docs/guides/platform/security#team-and-roles"
+                                    label="Team roles and permissions documentation"
+                                />
                             </div>
                         </TableHead>
-                        {mfaFeatureEnabled && <TableHead>2FA</TableHead>}
+                        <TableHead>2FA</TableHead>
                         <TableHead>Status</TableHead>
                         <TableHead className="text-right">{/* Actions */}</TableHead>
                     </TableRow>
@@ -160,7 +174,8 @@ export const TeamMembers: React.FC = () => {
                 <TableBody>
                     {allUsers?.map((user) => (
                         <TableRow key={user.id}>
-                            <TableCell>{user.name}</TableCell>
+                            {/* Invited users have no name yet — their name is just the email, so show a muted dash instead of duplicating it. */}
+                            <TableCell>{user.is_invitation ? <span className="text-text-secondary">–</span> : user.name}</TableCell>
 
                             <TableCell>{user.email}</TableCell>
 
@@ -168,35 +183,61 @@ export const TeamMembers: React.FC = () => {
                                 <div className="inline-flex items-center gap-2">
                                     <RoleBadge role={user.role} />
                                     {!hasRBAC && user.role !== 'administrator' && (
-                                        <StatusWithIcon
-                                            variant="warning"
-                                            tooltipContent={
-                                                <span>
-                                                    RBAC is only available for &apos;Growth&apos; plans. This role is overwritten by &apos;Full access&apos;.{' '}
-                                                    <StyledLink to={`/team/billing#plans`} className="text-s">
-                                                        Upgrade
-                                                    </StyledLink>{' '}
-                                                    to reactivate role.
-                                                </span>
-                                            }
-                                        >
-                                            <TriangleAlert />
-                                        </StatusWithIcon>
+                                        <Popover>
+                                            <PopoverTrigger asChild>
+                                                <button type="button" aria-label="Role access warning" className="focus-default rounded-ds-xs">
+                                                    <StatusWithIcon variant="warning">
+                                                        <TriangleAlert />
+                                                    </StatusWithIcon>
+                                                </button>
+                                            </PopoverTrigger>
+                                            <PopoverContent
+                                                side="bottom"
+                                                align="start"
+                                                className="flex w-72 flex-col gap-3 rounded-ds-sm border-ds-hairline border-border-muted bg-surface-overlay p-3 shadow-lg"
+                                            >
+                                                <div className="flex items-start justify-between gap-3">
+                                                    <p className="text-body-medium-medium text-text-strong">Role access changed</p>
+                                                    <PopoverClose asChild>
+                                                        <IconButton variant="ghost" size="sm" inline label="Close role access warning">
+                                                            <X />
+                                                        </IconButton>
+                                                    </PopoverClose>
+                                                </div>
+                                                {globalEnv.isHosted ? (
+                                                    <p className="text-body-small-regular text-text-secondary">
+                                                        This role is treated as Full access. Roles need Enterprise or Nango Cloud.{' '}
+                                                        <LinkButton asChild size="sm">
+                                                            <a href={SELF_HOSTED_UPGRADE_URL} target="_blank" rel="noopener noreferrer">
+                                                                Contact us
+                                                                <ArrowUpRight />
+                                                            </a>
+                                                        </LinkButton>
+                                                    </p>
+                                                ) : (
+                                                    <p className="text-body-small-regular text-text-secondary">
+                                                        This role is treated as Full access.{' '}
+                                                        <LinkButton asChild size="sm">
+                                                            <Link to="/team/billing#plans">Add the Growth add-on</Link>
+                                                        </LinkButton>{' '}
+                                                        to apply this role.
+                                                    </p>
+                                                )}
+                                            </PopoverContent>
+                                        </Popover>
                                     )}
                                 </div>
                             </TableCell>
 
-                            {mfaFeatureEnabled && (
-                                <TableCell>
-                                    {user.is_invitation ? (
-                                        <span className="text-text-secondary">—</span>
-                                    ) : user.mfaEnabled ? (
-                                        <Badge variant="success">Enabled</Badge>
-                                    ) : (
-                                        <Badge variant="ghost">Disabled</Badge>
-                                    )}
-                                </TableCell>
-                            )}
+                            <TableCell>
+                                {user.is_invitation ? (
+                                    <span className="text-text-secondary">—</span>
+                                ) : user.mfaEnabled ? (
+                                    <Badge variant="success">Enabled</Badge>
+                                ) : (
+                                    <Badge variant="ghost">Disabled</Badge>
+                                )}
+                            </TableCell>
 
                             <TableCell>
                                 {user.is_invitation ? (
@@ -216,7 +257,7 @@ export const TeamMembers: React.FC = () => {
                                         <PermissionGate condition={canManageTeam}>
                                             {(allowed) => (
                                                 <DropdownMenuTrigger asChild disabled={!allowed}>
-                                                    <IconButton variant="ghost" size="2xs" disabled={!allowed} label="Member actions">
+                                                    <IconButton variant="ghost" size="sm" disabled={!allowed} label="Member actions">
                                                         <Ellipsis />
                                                     </IconButton>
                                                 </DropdownMenuTrigger>
@@ -230,6 +271,8 @@ export const TeamMembers: React.FC = () => {
                                                 <DropdownMenuItem
                                                     onSelect={() =>
                                                         confirm({
+                                                            size: 'sm',
+                                                            icon: <Trash2 />,
                                                             title: 'Remove user',
                                                             description: `Are you sure you want to remove ${user.name} from the team?`,
                                                             onConfirm: () => onRemoveUser(user),
@@ -247,6 +290,8 @@ export const TeamMembers: React.FC = () => {
                                                 <DropdownMenuItem
                                                     onSelect={() =>
                                                         confirm({
+                                                            size: 'sm',
+                                                            icon: <Trash2 />,
                                                             title: 'Revoke invitation',
                                                             description: `Are you sure you want to revoke the invitation for ${user.email}?`,
                                                             onConfirm: () => onCancelInvitation(user),

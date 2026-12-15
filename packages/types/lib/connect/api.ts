@@ -70,6 +70,13 @@ export type PostConnectSessions = ApiEndpoint<{
             token: string;
             connect_link: string;
             expires_at: string;
+            /**
+             * Set it as an HttpOnly cookie named `nango_connect_session_binding` on the Nango host
+             * in the end user's browser. When the `connect-session-browser-binding` flag is on, Nango
+             * refuses to start an authorization flow for this session from any other browser.
+             * Absent when the instance has no signing key.
+             */
+            browser_binding_token?: string;
         };
     };
 }>;
@@ -93,6 +100,8 @@ export type PostPublicConnectSessionsReconnect = ApiEndpoint<{
             token: string;
             connect_link: string;
             expires_at: string;
+            /** See {@link PostConnectSessions}. */
+            browser_binding_token?: string;
         };
     };
 }>;
@@ -117,11 +126,14 @@ export type PostInternalConnectSessions = ApiEndpoint<{
     Audit: { kind: 'no-audit'; reason: 'non-auditable' };
     Method: 'POST';
     Path: '/api/v1/connect/sessions';
+    Querystring: { env: string };
     Success: PostConnectSessions['Success'];
     Body: Pick<
         ConnectSessionInput,
         'allowed_integrations' | 'end_user' | 'organization' | 'integrations_config_defaults' | 'overrides' | 'webhook_url_override'
-    >;
+    > & {
+        is_preview?: boolean | undefined;
+    };
 }>;
 
 export type PostPublicConnectTelemetry = ApiEndpoint<{
@@ -145,9 +157,10 @@ export type PostPublicConnectTelemetry = ApiEndpoint<{
             | 'click:finish'
             | 'click:outside'
             | 'popup:blocked_by_browser'
-            | 'popup:closed_early';
+            | 'popup:closed_early'
+            | 'view:invalid_field';
         timestamp: Date;
-        dimensions?: { integration?: string | undefined } | undefined;
+        dimensions?: { integration?: string | undefined; field?: string | undefined } | undefined;
     };
     // We use sendBeacon, it expects no response
     Success: never;

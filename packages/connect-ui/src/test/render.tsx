@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryHistory, createRouter, RouterProvider } from '@tanstack/react-router';
 import { render } from 'vitest-browser-react';
 
+import { TooltipProvider } from '@nangohq/design-system';
+
 import { I18nProvider } from '@/lib/i18n';
 import { routeTree } from '@/lib/routes';
 import { useGlobal } from '@/lib/store';
@@ -25,7 +27,8 @@ const STORE_DEFAULTS: StorePatch = {
     isAuthLink: false,
     detectClosedAuthWindow: false,
     isPreview: false,
-    showWatermark: false
+    theme: 'light',
+    settings: null
 };
 
 /**
@@ -42,7 +45,9 @@ export async function renderApp({ route, seedStore }: { route: string; seedStore
     return render(
         <QueryClientProvider client={queryClient}>
             <I18nProvider defaultLanguage="en">
-                <RouterProvider router={router} />
+                <TooltipProvider>
+                    <RouterProvider router={router} />
+                </TooltipProvider>
             </I18nProvider>
         </QueryClientProvider>
     );

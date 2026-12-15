@@ -74,7 +74,7 @@ After receiving the webhook, you can trigger a sync or take action for that conn
 
 ```bash
 curl -X POST "https://api.nango.dev/sync/trigger" \
-  -H "Authorization: Bearer <NANGO_SECRET_KEY>" \
+  -H "Authorization: Bearer <NANGO-API-KEY>" \
   -H "Content-Type: application/json" \
   -d '{
     "sync_mode": "incremental",
@@ -87,7 +87,7 @@ curl -X POST "https://api.nango.dev/sync/trigger" \
 <Note>
 If you prefer Nango to automatically run a sync when the webhook arrives (instead of forwarding it to your app), you can enable webhook processing in a sync script using `webhookSubscriptions` and `onWebhook`.
 
-See: [Real-time syncs](/implementation-guides/use-cases/syncs/realtime-syncs)
+See: [Real-time syncs](/guides/syncs/realtime-syncs)
 </Note>
 
 ## Connection matching

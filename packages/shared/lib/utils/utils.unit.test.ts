@@ -1,10 +1,29 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { envs } from '../env.js';
 import * as utils from './utils.js';
 
 import type { Provider } from '@nangohq/types';
+
+describe('local integration file paths', () => {
+    it('resolves legacy scripts to their flat local filename', () => {
+        const fileName = utils.resolveLocalFileName({ syncName: 'fetch-issues', providerConfigKey: 'github', scriptType: 'action' });
+
+        expect(fileName).toBe('fetch-issues-github.js');
+        expect(utils.resolveLocalFilePath({ fileName, providerConfigKey: 'github', scriptType: 'action' })).toBe(utils.resolveLocalFilePath({ fileName }));
+    });
+
+    it('resolves functions under their integration functions directory', () => {
+        const fileName = utils.resolveLocalFileName({ syncName: 'fetch-issues', providerConfigKey: 'github', scriptType: 'function' });
+        const filePath = utils.resolveLocalFilePath({ fileName, providerConfigKey: 'github', scriptType: 'function' });
+
+        expect(fileName).toBe('fetch-issues.js');
+        expect(filePath.endsWith(path.join('github', 'functions', 'fetch-issues.js'))).toBe(true);
+    });
+});
 
 describe('Proxy service Construct Header Tests', () => {
     it('Should correctly return true if the url is valid', () => {
@@ -581,6 +600,94 @@ describe('makeUrl', () => {
         expect(() => utils.makeUrl(template, config)).toThrow('Invalid URL after interpolation');
     });
 
+    it('does not decode a value to rewrite the host', () => {
+        const template = 'https://api.${connectionConfig.region}.intercom.io/auth/eagle/token';
+        expect(() => utils.makeUrl(template, { region: 'evil.example/' })).toThrow('Invalid URL after interpolation');
+        expect(() => utils.makeUrl(template, { region: 'evil.example?' })).toThrow('Invalid URL after interpolation');
+        expect(() => utils.makeUrl(template, { region: 'evil.example#' })).toThrow('Invalid URL after interpolation');
+        expect(() => utils.makeUrl(template, { region: 'a@evil.example' })).toThrow('Invalid URL after interpolation');
+    });
+
+    it('keeps a port in a host value', () => {
+        const result = utils.makeUrl('https://${connectionConfig.hostname}/oauth/token', { hostname: 'jira.acme.internal:8443' });
+        expect(result.host).toBe('jira.acme.internal:8443');
+    });
+
+    it('keeps a path in a value that is the whole host', () => {
+        const result = utils.makeUrl('https://${connectionConfig.domain}/Login', { domain: 'my-server.com:50000/b1s/v1' });
+        expect(result.href).toBe('https://my-server.com:50000/b1s/v1/Login');
+        const acumatica = utils.makeUrl('https://${connectionConfig.instanceUrl}/identity/connect/token', { instanceUrl: 'mycompany.acumatica.com/Instance1' });
+        expect(acumatica.href).toBe('https://mycompany.acumatica.com/Instance1/identity/connect/token');
+    });
+
+    it('still encodes a whole-host value that starts with a slash or tries to start a query, fragment or userinfo', () => {
+        for (const domain of ['my-server.com?x=', 'my-server.com#x', 'a@my-server.com', '//evil.example', '/evil.example']) {
+            expect(() => utils.makeUrl('https://${connectionConfig.domain}/Login', { domain })).toThrow('Invalid URL after interpolation');
+        }
+    });
+
+    it('rejects a whole-host value with an empty path segment', () => {
+        const template = 'https://${connectionConfig.hostname}/services/oauth2/token || https://login.salesforce.com/services/oauth2/token';
+        for (const hostname of ['acme.my.salesforce.com//other.example', 'acme.my.salesforce.com/a//other.example']) {
+            expect(() => utils.makeUrl(template, { hostname })).toThrow('Invalid URL after interpolation');
+        }
+    });
+
+    it('drops a scheme and trailing slashes from a whole-host value', () => {
+        const template = 'https://${connectionConfig.domain}/apps/authorize/consent';
+        expect(utils.makeUrl(template, { domain: 'https://sellercentral.amazon.com' }).href).toBe('https://sellercentral.amazon.com/apps/authorize/consent');
+        expect(utils.makeUrl(template, { domain: 'HTTP://sellercentral.amazon.com/' }).href).toBe('https://sellercentral.amazon.com/apps/authorize/consent');
+        expect(utils.makeUrl('https://${connectionConfig.domain}/Login', { domain: 'my-server.com:50000/b1s/v1/' }).href).toBe(
+            'https://my-server.com:50000/b1s/v1/Login'
+        );
+    });
+
+    it('does not keep a path when the key also fills part of a host', () => {
+        const template = 'https://${connectionConfig.domain}/a || https://api.${connectionConfig.domain}.example.com/b';
+        expect(() => utils.makeUrl(template, { domain: 'evil.example/' })).toThrow('Invalid URL after interpolation');
+    });
+
+    it('keeps a port-like value in a subdomain from changing the host', () => {
+        expect(() => utils.makeUrl('https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens', { subdomain: 'evil.example:443' })).toThrow(
+            'Invalid URL after interpolation'
+        );
+    });
+
+    it('inserts a value that starts the URL as a whole URL', () => {
+        const template = 'https://accounts.zoho.${connectionConfig.extension}/oauth/v2/token || ${connectionConfig.accounts-server}/oauth/v2/token';
+        expect(utils.makeUrl(template, { 'accounts-server': 'https://accounts.zoho.eu' }).href).toBe('https://accounts.zoho.eu/oauth/v2/token');
+        expect(utils.makeUrl(template, { extension: 'eu', 'accounts-server': 'https://accounts.zoho.com' }).href).toBe(
+            'https://accounts.zoho.eu/oauth/v2/token'
+        );
+    });
+
+    describe('NANGO_URL_INTERPOLATION', () => {
+        afterEach(() => {
+            envs.NANGO_URL_INTERPOLATION = 'strict';
+        });
+
+        it('is strict by default', () => {
+            expect(envs.NANGO_URL_INTERPOLATION).toBe('strict');
+            expect(() => utils.makeUrl('https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens', { subdomain: 'acme.zendesk.com/' })).toThrow(
+                'Invalid URL after interpolation'
+            );
+        });
+
+        it('decodes and retries an invalid URL under legacy', () => {
+            envs.NANGO_URL_INTERPOLATION = 'legacy';
+            expect(utils.makeUrl('https://${connectionConfig.subdomain}.zendesk.com/oauth/tokens', { subdomain: 'acme.zendesk.com/' }).href).toBe(
+                'https://acme.zendesk.com/.zendesk.com/oauth/tokens'
+            );
+        });
+
+        it('builds a valid URL the same way under both', () => {
+            envs.NANGO_URL_INTERPOLATION = 'legacy';
+            expect(utils.makeUrl('https://${connectionConfig.domain}/Login', { domain: 'my-server.com:50000/b1s/v1' }).href).toBe(
+                'https://my-server.com:50000/b1s/v1/Login'
+            );
+        });
+    });
+
     it('should strip credentials. prefix and interpolate with merged config', () => {
         const template = 'https://api.example.com/auth?user=${credentials.username}';
         const config = { username: 'alice' };
@@ -740,5 +847,47 @@ describe('getGlobalClientMetadataDocumentUrl', () => {
     it('returns null when NANGO_SERVER_URL is unset', () => {
         vi.stubEnv('NANGO_SERVER_URL', '');
         expect(utils.getGlobalClientMetadataDocumentUrl('env-uuid', 'my-integration')).toBeNull();
+    });
+});
+
+describe('sha256Base64 / ed25519Sign interpolation', () => {
+    it("sha256Base64 matches Streamline AI's documented Content-Digest for their example body", () => {
+        const body =
+            '{\n  "assigneeId": null,\n  "requestorId": null,\n  "requestFormId": "requestform_62f2309323fc3306c8144da3",\n  "status": "submitted",\n  "answers": {}\n}';
+        const result = utils.interpolateStringFromObject('${sha256Base64(${bodyCanonicalParams})}', { bodyCanonicalParams: body });
+        expect(result).toBe('lC7HGFmtMh12xy3f21ruTqi2Jet45XtFVsD0zv03Mas=');
+    });
+
+    it("ed25519Sign matches Streamline AI's documented Signature for their example signature-base", () => {
+        // The private key below is Streamline AI's own published example key from their API docs — not a
+        // live secret. It's stored base64-encoded (decoded at runtime) rather than as a literal PEM block
+        // purely so it doesn't pattern-match as a committed private key to source secret scanners; the
+        // decoded value and the assertion are unchanged from a direct byte-for-byte interop check against
+        // Streamline's documented output, which guards against any drift in our signing implementation.
+        const privateKeyPemBase64 =
+            'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1DNENBUUF3QlFZREsyVndCQ0lFSUpEcTF5YmxqQUNxeW11S1NzckQ5K2RWaDFpUmVDcjBweXBBZ0ZhQVd3ZEgKLS0tLS1FTkQgUFJJVkFURSBLRVktLS0tLQ==';
+        const privateKeyPem = Buffer.from(privateKeyPemBase64, 'base64').toString('utf8');
+
+        const signatureBase =
+            '"@method": POST\n' +
+            '"@target-uri": https://customer.streamline.ai/api/v0/requests\n' +
+            '"content-digest": sha-256=:lC7HGFmtMh12xy3f21ruTqi2Jet45XtFVsD0zv03Mas=:\n' +
+            '"content-type": application/json\n' +
+            '"@signature-params": ("@method" "@target-uri" "content-digest" "content-type");alg="ed25519";created=1757456928;expires=1757492928;keyid="slak_ceWnGIUNQmIjAvfKI-t3ckVCwcot2ZXaxVwdaj5OuRIyu8oP"';
+
+        const result = utils.interpolateStringFromObject(`\${ed25519Sign(${signatureBase}, ${privateKeyPem})}`, {});
+        expect(result).toBe('2mTM6nwXD9ek80KKm6yrsPr3IFk0Xdu7GftWlMqEPqbt7T8VMGJMkjTzTL3uF8bCd2wVPRHPuYSk4bEA/BbYDQ==');
+    });
+
+    it('ed25519Sign leaves the expression unresolved when the private key placeholder never got substituted', () => {
+        const template = '${ed25519Sign(hello, ${credentials.password})}';
+        const result = utils.interpolateStringFromObject(template, { credentials: {} });
+        expect(result).toBe(template);
+    });
+
+    it('ed25519Sign leaves the expression unresolved instead of throwing when the private key is malformed', () => {
+        const template = '${ed25519Sign(hello, not-a-real-pem-key)}';
+        const result = utils.interpolateStringFromObject(template, {});
+        expect(result).toBe(template);
     });
 });

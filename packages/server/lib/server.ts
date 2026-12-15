@@ -8,25 +8,43 @@ import * as cron from 'node-cron';
 import qs from 'qs';
 import { WebSocketServer } from 'ws';
 
-import { billing } from '@nangohq/billing';
 import db, { KnexDatabase } from '@nangohq/database';
 import { destroy as destroyFeatureFlags, initialize as initializeFeatureFlags } from '@nangohq/feature-flags';
+import {
+    destroyHostedTelemetryDb,
+    hostedTelemetry,
+    hostedTelemetryDb,
+    initHostedTelemetry,
+    migrateHostedTelemetryDb,
+    startHostedTelemetryPartitions
+} from '@nangohq/hosted-telemetry';
 import { migrate as migrateKeystore } from '@nangohq/keystore';
 import { destroy as destroyKvstore } from '@nangohq/kvstore';
 import { destroy as destroyLogs, start as migrateLogs, otlp } from '@nangohq/logs';
 import { records } from '@nangohq/records';
-import { getGlobalOAuthCallbackUrl, getOtlpRoutes, getProviders, getServerPort, getWebsocketsPath, pubsub } from '@nangohq/shared';
-import { flags, getLogger, NANGO_VERSION, once, report } from '@nangohq/utils';
+import {
+    getGlobalOAuthCallbackUrl,
+    getOtlpRoutes,
+    getProviders,
+    getServerPort,
+    getWebsocketsPath,
+    loadCatalog,
+    productTracking,
+    pubsub
+} from '@nangohq/shared';
+import { flags, getLogger, metrics, NANGO_VERSION, once, report } from '@nangohq/utils';
 
+import { destroyAuditDb, migrateAuditDb, startAuditPartitions } from './auditDb.js';
 import publisher from './clients/publisher.client.js';
 import { deleteOldData } from './crons/deleteOldData.js';
-import { lambdaKeepWarmCron } from './crons/lambdaKeepWarm.js';
+import { drainLambdaKeepWarm, lambdaKeepWarmCron } from './crons/lambdaKeepWarm.js';
+import { manageGrowthAddonsCron } from './crons/manageGrowthAddons.js';
 import { refreshConnectionsCron } from './crons/refreshConnections.js';
 import { timeoutFunctionAsyncJobsCron } from './crons/timeoutFunctionAsyncJobs.js';
 import { timeoutLogsOperations } from './crons/timeoutLogsOperations.js';
-import { trialCron } from './crons/trial.js';
 import { envs } from './env.js';
 import { migrateFleets, stopFleets } from './fleet.js';
+import { checkEnterpriseLicense } from './license.js';
 import { beginShutdown } from './ready.js';
 import { router } from './routes.js';
 import { tasks } from './tasks/index.js';
@@ -49,6 +67,9 @@ process.on('uncaughtException', (err) => {
     report(err);
     // not closing on purpose
 });
+
+// no-op in cloud and in the community image
+await checkEnterpriseLicense();
 
 const app = express();
 
@@ -86,9 +107,18 @@ if (NANGO_MIGRATE_AT_START === 'true') {
     await records.migrate();
     await migrateFleets();
     await tasks.migrate();
+    await migrateAuditDb();
+    await migrateHostedTelemetryDb();
     await db.destroy();
 } else {
     logger.info('Not migrating database');
+}
+
+const auditPartitions = startAuditPartitions();
+const hostedTelemetryPartitions = startHostedTelemetryPartitions();
+const telemetryDb = hostedTelemetryDb();
+if (telemetryDb) {
+    initHostedTelemetry({ knex: telemetryDb });
 }
 
 // Preload providers
@@ -98,7 +128,7 @@ refreshConnectionsCron();
 timeoutLogsOperations();
 timeoutFunctionAsyncJobsCron();
 deleteOldData();
-trialCron();
+manageGrowthAddonsCron();
 lambdaKeepWarmCron();
 tasks.start();
 void otlp.register(getOtlpRoutes);
@@ -109,6 +139,8 @@ if (pubsubConnect.isErr()) {
 }
 
 await initializeFeatureFlags();
+// Read before serving requests, rather than in the first one that needs the catalog.
+loadCatalog();
 
 const port = getServerPort();
 server.listen(port, () => {
@@ -124,26 +156,36 @@ const close = once(() => {
     logger.info('Closing...');
 
     cron.getTasks().forEach((task) => task.stop());
+    // Start draining now so it overlaps with server.close() waiting for open connections.
+    const keepWarmDrained = drainLambdaKeepWarm(envs.CRON_LAMBDA_KEEP_WARM_SHUTDOWN_DRAIN_MS);
 
     // eslint-disable-next-line @typescript-eslint/no-misused-promises
     server.close(async () => {
+        // The keep-warm run publishes to pubsub and releases its lock in kvstore; let it finish before tearing those down.
+        await keepWarmDrained;
         wss.close();
         await stopFleets();
+        await auditPartitions?.abort();
+        await destroyAuditDb();
+        await hostedTelemetryPartitions?.abort();
         await tasks.stop();
+        await hostedTelemetry.shutdown();
+        await destroyHostedTelemetryDb();
         await db.destroy();
         await records.close();
         await destroyLogs();
         otlp.stop();
         await destroyKvstore();
         await destroyFeatureFlags();
-        await billing.shutdown();
         await egressTelemetryRecorder.shutdown();
         await pubsub.disconnect();
+        await productTracking.shutdown();
 
         logger.close();
 
         console.info('Closed');
 
+        await metrics.flush();
         process.exit();
     });
 });

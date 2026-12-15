@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import { ENVS, parseEnvs } from './parse.js';
@@ -16,12 +18,208 @@ describe('parse', () => {
 
     it('should have some default', () => {
         const res = parseEnvs(ENVS, {});
-        expect(res).toMatchObject({ NANGO_DB_SSL: false, NANGO_PERSIST_PORT: 3007 });
+        expect(res).toMatchObject({ NANGO_DB_SSL: false, NANGO_PERSIST_PORT: 3007, ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN: 0 });
     });
 
-    it('should parse the sandbox compiler template', () => {
-        const res = parseEnvs(ENVS, { E2B_SANDBOX_COMPILER_TEMPLATE: 'blank-workspace:dev' });
-        expect(res.E2B_SANDBOX_COMPILER_TEMPLATE).toBe('blank-workspace:dev');
+    it.each([undefined, '', '   '])('allows an unset or blank signup ad cookie name while disabled (%j)', (name) => {
+        const res = parseEnvs(ENVS, { SIGNUP_AD_CONTEXT_COOKIE_NAME: name });
+        expect(res.SIGNUP_AD_CONTEXT_ENABLED).toBe(false);
+        expect(res.SIGNUP_AD_CONTEXT_COOKIE_NAME).toBeUndefined();
+    });
+
+    it.each([undefined, '', '   '])('requires a cookie name when signup ad context is enabled (%j)', (name) => {
+        expect(() => parseEnvs(ENVS, { SIGNUP_AD_CONTEXT_ENABLED: 'true', SIGNUP_AD_CONTEXT_COOKIE_NAME: name })).toThrowError(
+            /SIGNUP_AD_CONTEXT_COOKIE_NAME is required/
+        );
+    });
+
+    it('accepts a custom signup ad cookie name when enabled', () => {
+        const res = parseEnvs(ENVS, { SIGNUP_AD_CONTEXT_ENABLED: 'true', SIGNUP_AD_CONTEXT_COOKIE_NAME: 'nango_signup_ads_prod' });
+        expect(res.SIGNUP_AD_CONTEXT_ENABLED).toBe(true);
+        expect(res.SIGNUP_AD_CONTEXT_COOKIE_NAME).toBe('nango_signup_ads_prod');
+    });
+
+    it.each(['invalid;name', 'a'.repeat(65)])('rejects an invalid nonempty signup ad cookie name', (name) => {
+        expect(() => parseEnvs(ENVS, { SIGNUP_AD_CONTEXT_COOKIE_NAME: name })).toThrowError(/SIGNUP_AD_CONTEXT_COOKIE_NAME/);
+    });
+
+    it('parses the local Nango user id as a non-negative integer', () => {
+        expect(parseEnvs(ENVS, { LOCAL_NANGO_USER_ID: '0' }).LOCAL_NANGO_USER_ID).toBe(0);
+        expect(parseEnvs(ENVS, { LOCAL_NANGO_USER_ID: '1e2' }).LOCAL_NANGO_USER_ID).toBe(100);
+        expect(() => parseEnvs(ENVS, { LOCAL_NANGO_USER_ID: '1.5' })).toThrowError(/LOCAL_NANGO_USER_ID/);
+        expect(() => parseEnvs(ENVS, { LOCAL_NANGO_USER_ID: '-1' })).toThrowError(/LOCAL_NANGO_USER_ID/);
+    });
+
+    it('rejects an audit batch window the visibility timeout cannot cover', () => {
+        // 30 s visibility leaves 10 s after the 20 s write, half of it for the delete: 5 s.
+        expect(parseEnvs(ENVS, {}).NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS).toBe(5000);
+        expect(() => parseEnvs(ENVS, { NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS: '5001' })).toThrowError(/NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS/);
+        expect(
+            parseEnvs(ENVS, { NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS: '10000', NANGO_AUDIT_CONSUMER_VISIBILITY_TIMEOUT_SECONDS: '60' })
+                .NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS
+        ).toBe(10000);
+    });
+
+    it('parses the audit trail data-plane scopes', () => {
+        expect(parseEnvs(ENVS, {}).FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES).toEqual(['read_credentials']);
+        expect(parseEnvs(ENVS, { FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: '' }).FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES).toEqual(['read_credentials']);
+        expect(parseEnvs(ENVS, { FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: 'all' }).FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES).toEqual(['read_credentials']);
+        expect(parseEnvs(ENVS, { FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: 'none' }).FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES).toEqual([]);
+        expect(parseEnvs(ENVS, { FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: ' read_credentials ' }).FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES).toEqual(['read_credentials']);
+        expect(() => parseEnvs(ENVS, { FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: 'read_records' })).toThrowError(/FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES/);
+        expect(() => parseEnvs(ENVS, { FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: 'none,read_credentials' })).toThrowError(/FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES/);
+    });
+
+    it('should parse the throttled immediate limit', () => {
+        expect(parseEnvs(ENVS, { ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN: '123' }).ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN).toBe(123);
+        // 0 disables throttling
+        expect(parseEnvs(ENVS, { ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN: '0' }).ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN).toBe(0);
+        expect(() => parseEnvs(ENVS, { ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN: '-1' })).toThrowError();
+    });
+
+    it('accepts the templates bucket settings unset or non-empty, and rejects empty or blank strings', () => {
+        expect(parseEnvs(ENVS, {}).AWS_TEMPLATES_BUCKET_NAME).toBeUndefined();
+        expect(parseEnvs(ENVS, { AWS_TEMPLATES_BUCKET_NAME: 'templates', AWS_TEMPLATES_REGION: 'us-west-2' })).toMatchObject({
+            AWS_TEMPLATES_BUCKET_NAME: 'templates',
+            AWS_TEMPLATES_REGION: 'us-west-2'
+        });
+        expect(() => parseEnvs(ENVS, { AWS_TEMPLATES_BUCKET_NAME: '' })).toThrowError(/AWS_TEMPLATES_BUCKET_NAME/);
+        expect(() => parseEnvs(ENVS, { AWS_TEMPLATES_REGION: '' })).toThrowError(/AWS_TEMPLATES_REGION/);
+        expect(() => parseEnvs(ENVS, { AWS_TEMPLATES_BUCKET_NAME: '  ' })).toThrowError(/AWS_TEMPLATES_BUCKET_NAME/);
+        expect(parseEnvs(ENVS, { AWS_TEMPLATES_BUCKET_NAME: ' templates ' }).AWS_TEMPLATES_BUCKET_NAME).toBe('templates');
+    });
+
+    it('rejects NANGO_INTERNAL_AUTH_REQUIRED=1', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_INTERNAL_AUTH_REQUIRED: '1' })).toThrowError(/NANGO_INTERNAL_AUTH_REQUIRED/);
+    });
+
+    it('defaults NANGO_INTERNAL_AUTH_REQUIRED to false', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.NANGO_INTERNAL_AUTH_REQUIRED).toBe(false);
+        expect(res.NANGO_INTERNAL_AUTH_OMIT_SECRET_KEY).toBe(false);
+        expect(res.NANGO_INTERNAL_AUTH_TOKEN).toBeUndefined();
+        expect(res.NANGO_INTERNAL_AUTH_SIGNING_KEY).toBeUndefined();
+        expect(res).not.toHaveProperty('NANGO_INTERNAL_AUTH_TOKEN_FILE');
+        expect(res.NANGO_INTERNAL_AUTH_RUNNER_NODE_TOKEN).toBeUndefined();
+        expect(res.NANGO_INTERNAL_AUTH_RUNNER_PUBLIC_KEY).toBeUndefined();
+        expect(res).not.toHaveProperty('NANGO_INTERNAL_AUTH_RUNNER_SERVICE_ACCOUNT');
+        expect(res).not.toHaveProperty('NANGO_INTERNAL_AUTH_AUDIENCE');
+        expect(res.NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY).toBeUndefined();
+        expect(res.NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS).toEqual([]);
+        expect(res.NANGO_INTERNAL_AUTH_SERVER_PRIVATE_KEY).toBeUndefined();
+        expect(res.NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS).toEqual([]);
+    });
+
+    it('rejects a jobs private key that is not paired with its public key', () => {
+        const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+        const pem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+        const raw = Buffer.from(publicKey.export({ format: 'der', type: 'spki' }))
+            .subarray(12)
+            .toString('base64url');
+        expect(() => parseEnvs(ENVS, { NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY: pem })).toThrowError(/NANGO_INTERNAL_AUTH_JOBS_KEY_ID/);
+        expect(() =>
+            parseEnvs(ENVS, {
+                NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY: pem,
+                NANGO_INTERNAL_AUTH_JOBS_KEY_ID: 'jobs-2026-09',
+                NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: JSON.stringify([{ kid: 'other', publicKey: raw }])
+            })
+        ).toThrowError(/NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS/);
+    });
+
+    it('rejects internal auth public keys that are not a JSON array', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: 'jobs-2026-09:not-json' })).toThrowError(/Invalid JSON/);
+        expect(() =>
+            parseEnvs(ENVS, {
+                NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: JSON.stringify({ kid: 'jobs-2026-09', publicKey: 'A'.repeat(43) })
+            })
+        ).toThrowError(/expected array/);
+        expect(() =>
+            parseEnvs(ENVS, {
+                NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: JSON.stringify([
+                    { kid: 'jobs-2026-09', publicKey: 'A'.repeat(43) },
+                    { kid: 'jobs-2026-09', publicKey: 'B'.repeat(43) }
+                ])
+            })
+        ).toThrowError(/repeats kid jobs-2026-09/);
+    });
+
+    it('rejects __proto__ as an internal auth key id', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: JSON.stringify([{ kid: '__proto__', publicKey: 'A'.repeat(43) }]) })).toThrowError(
+            /NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS/
+        );
+    });
+
+    it('rejects a jobs public key that does not match the private key', () => {
+        const { privateKey } = generateKeyPairSync('ed25519');
+        const { publicKey: otherPublicKey } = generateKeyPairSync('ed25519');
+        const pem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+        const otherRaw = Buffer.from(otherPublicKey.export({ format: 'der', type: 'spki' }))
+            .subarray(12)
+            .toString('base64url');
+        expect(() =>
+            parseEnvs(ENVS, {
+                NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY: pem,
+                NANGO_INTERNAL_AUTH_JOBS_KEY_ID: 'jobs-2026-09',
+                NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: JSON.stringify([{ kid: 'jobs-2026-09', publicKey: otherRaw }])
+            })
+        ).toThrowError(/does not match/);
+    });
+
+    it('accepts a jobs key pair whose kid is in the public key list', () => {
+        const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+        const pem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+        const raw = Buffer.from(publicKey.export({ format: 'der', type: 'spki' }))
+            .subarray(12)
+            .toString('base64url');
+        const res = parseEnvs(ENVS, {
+            NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY: pem,
+            NANGO_INTERNAL_AUTH_JOBS_KEY_ID: 'jobs-2026-09',
+            NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: JSON.stringify([
+                { kid: 'jobs-2026-09', publicKey: raw },
+                { kid: 'jobs-2026-10', publicKey: raw }
+            ])
+        });
+        expect(res.NANGO_INTERNAL_AUTH_JOBS_KEY_ID).toBe('jobs-2026-09');
+        expect(res.NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS).toEqual([
+            { kid: 'jobs-2026-09', publicKey: raw },
+            { kid: 'jobs-2026-10', publicKey: raw }
+        ]);
+    });
+
+    it('defaults NANGO_LOG_FUNCTION_INPUT to true and parses false', () => {
+        expect(parseEnvs(ENVS, {}).NANGO_LOG_FUNCTION_INPUT).toBe(true);
+        expect(parseEnvs(ENVS, { NANGO_LOG_FUNCTION_INPUT: 'false' }).NANGO_LOG_FUNCTION_INPUT).toBe(false);
+        expect(parseEnvs(ENVS, { NANGO_LOG_FUNCTION_INPUT: 'true' }).NANGO_LOG_FUNCTION_INPUT).toBe(true);
+    });
+
+    it('defaults NANGO_LOG_FUNCTION_OUTPUT to true and parses false', () => {
+        expect(parseEnvs(ENVS, {}).NANGO_LOG_FUNCTION_OUTPUT).toBe(true);
+        expect(parseEnvs(ENVS, { NANGO_LOG_FUNCTION_OUTPUT: 'false' }).NANGO_LOG_FUNCTION_OUTPUT).toBe(false);
+        expect(parseEnvs(ENVS, { NANGO_LOG_FUNCTION_OUTPUT: 'true' }).NANGO_LOG_FUNCTION_OUTPUT).toBe(true);
+    });
+
+    it('defaults NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY to false', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY).toBe(false);
+    });
+
+    it('parses NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY', () => {
+        expect(parseEnvs(ENVS, { NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY: 'true' }).NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY).toBe(true);
+        expect(parseEnvs(ENVS, { NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY: 'false' }).NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY).toBe(false);
+    });
+
+    it('defaults NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS to no overrides', () => {
+        expect(parseEnvs(ENVS, {}).NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS).toEqual({});
+        expect(parseEnvs(ENVS, { NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS: ' ' }).NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS).toEqual({});
+    });
+
+    it('parses NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS', () => {
+        const res = parseEnvs(ENVS, { NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS: '{"environmentId": true, "accountId": false}' });
+        expect(res.NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS).toEqual({ environmentId: true, accountId: false });
+    });
+
+    it.each(['not json', '["environmentId"]', '{"environmentId": "true"}', '{"": true}'])('rejects NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS=%s', (value) => {
+        expect(() => parseEnvs(ENVS, { NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS: value })).toThrow();
     });
 
     it('should parse the management MCP server URL', () => {
@@ -29,13 +227,31 @@ describe('parse', () => {
         expect(res.NANGO_MANAGEMENT_MCP_SERVER_URL).toBe('https://mcp-development.nango.dev');
     });
 
-    it('should parse E2B sandbox metric settings', () => {
+    it('should parse the OpenAI Apps challenge token', () => {
+        const res = parseEnvs(ENVS, { NANGO_OPENAI_APPS_CHALLENGE_TOKEN: 'challenge-token' });
+        expect(res.NANGO_OPENAI_APPS_CHALLENGE_TOKEN).toBe('challenge-token');
+    });
+
+    it('parses OAuth server settings', () => {
         const res = parseEnvs(ENVS, {
-            E2B_SANDBOX_METRICS_POLL_INTERVAL_MS: '120000',
-            E2B_SANDBOX_METRICS_REQUEST_TIMEOUT_MS: '5000'
+            NANGO_OAUTH_SERVER_BASE_URL: 'https://api.example.com',
+            NANGO_OAUTH_SERVER_COOKIE_KEYS: '["first","second"]',
+            NANGO_OAUTH_SERVER_JWKS: '{"keys":[]}'
         });
-        expect(res.E2B_SANDBOX_METRICS_POLL_INTERVAL_MS).toBe(120_000);
-        expect(res.E2B_SANDBOX_METRICS_REQUEST_TIMEOUT_MS).toBe(5_000);
+        expect(res).toMatchObject({
+            NANGO_OAUTH_SERVER_BASE_URL: 'https://api.example.com'
+        });
+    });
+
+    it('should accept `/` as NANGO_DASHBOARD_API_URL', () => {
+        const res = parseEnvs(ENVS, { NANGO_DASHBOARD_API_URL: '/' });
+        expect(res.NANGO_DASHBOARD_API_URL).toBe('/');
+    });
+
+    it('should reject a path other than `/` for NANGO_DASHBOARD_API_URL', () => {
+        expect(() => {
+            parseEnvs(ENVS, { NANGO_DASHBOARD_API_URL: '/nango-api' });
+        }).toThrow();
     });
 
     it('should parse the sandbox provider', () => {
@@ -152,12 +368,13 @@ describe('parse', () => {
     it('should parse JOBS_PROCESSOR_CONFIG', () => {
         const res = parseEnvs(ENVS, {
             JOBS_PROCESSOR_CONFIG:
-                '[{"groupKeyPattern":"sync","maxConcurrency":200},{"groupKeyPattern":"action","maxConcurrency":200},{"groupKeyPattern":"webhook","maxConcurrency":200},{"groupKeyPattern":"on-event","maxConcurrency":50}]'
+                '[{"groupKeyPattern":"sync","maxConcurrency":200},{"groupKeyPattern":"action","maxConcurrency":200},{"groupKeyPattern":"function","maxConcurrency":200},{"groupKeyPattern":"webhook","maxConcurrency":200},{"groupKeyPattern":"on-event","maxConcurrency":50}]'
         });
         expect(res).toMatchObject({
             JOBS_PROCESSOR_CONFIG: [
                 { groupKeyPattern: 'sync', maxConcurrency: 200 },
                 { groupKeyPattern: 'action', maxConcurrency: 200 },
+                { groupKeyPattern: 'function', maxConcurrency: 200 },
                 { groupKeyPattern: 'webhook', maxConcurrency: 200 },
                 { groupKeyPattern: 'on-event', maxConcurrency: 50 }
             ]
@@ -219,15 +436,199 @@ describe('parse', () => {
         }).toThrow();
     });
 
+    it('should default NANGO_OUTBOUND_URL_POLICY_MCP to undefined when unset', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.NANGO_OUTBOUND_URL_POLICY_MCP).toBeUndefined();
+    });
+
+    it('should parse a valid NANGO_OUTBOUND_URL_POLICY_MCP', () => {
+        const res = parseEnvs(ENVS, { NANGO_OUTBOUND_URL_POLICY_MCP: JSON.stringify({ blockPrivateIps: true }) });
+        expect(res.NANGO_OUTBOUND_URL_POLICY_MCP).toEqual({ blockPrivateIps: true });
+    });
+
+    it('should throw on invalid JSON in NANGO_OUTBOUND_URL_POLICY_MCP', () => {
+        expect(() => {
+            parseEnvs(ENVS, { NANGO_OUTBOUND_URL_POLICY_MCP: 'not-json' });
+        }).toThrow('Invalid JSON in NANGO_OUTBOUND_URL_POLICY_MCP');
+    });
+
     it('should throw on unknown keys in NANGO_OUTBOUND_URL_POLICY_OAUTH (typos fail fast)', () => {
         expect(() => {
             parseEnvs(ENVS, { NANGO_OUTBOUND_URL_POLICY_OAUTH: JSON.stringify({ blockPrivateIp: false }) });
         }).toThrow();
     });
 
+    it('should default RUNNER_EGRESS_NANGO_POD_SELECTOR to persist, jobs, and server', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.RUNNER_EGRESS_NANGO_POD_SELECTOR).toEqual({
+            matchExpressions: [{ key: 'app.kubernetes.io/component', operator: 'In', values: ['persist', 'jobs', 'server'] }]
+        });
+    });
+
+    it('should parse a valid RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        const selector = { matchLabels: { app: 'persist' } };
+        const res = parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify(selector) });
+        expect(res.RUNNER_EGRESS_NANGO_POD_SELECTOR).toEqual(selector);
+    });
+
+    it('should throw on an empty RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({}) });
+        }).toThrow(/empty selector is not allowed/);
+    });
+
+    it('should throw on invalid JSON in RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: 'not-json' });
+        }).toThrow('Invalid JSON in RUNNER_EGRESS_NANGO_POD_SELECTOR');
+    });
+
+    it('should parse Exists without values', () => {
+        const selector = { matchExpressions: [{ key: 'app.kubernetes.io/component', operator: 'Exists' }] };
+        const res = parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify(selector) });
+        expect(res.RUNNER_EGRESS_NANGO_POD_SELECTOR).toEqual(selector);
+    });
+
+    it('should throw when In/NotIn is missing values', () => {
+        expect(() => {
+            parseEnvs(ENVS, {
+                RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({
+                    matchExpressions: [{ key: 'app.kubernetes.io/component', operator: 'In' }]
+                })
+            });
+        }).toThrow(/require values for In\/NotIn/);
+    });
+
+    it('should throw when Exists/DoesNotExist includes values', () => {
+        expect(() => {
+            parseEnvs(ENVS, {
+                RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({
+                    matchExpressions: [{ key: 'app.kubernetes.io/component', operator: 'Exists', values: ['persist'] }]
+                })
+            });
+        }).toThrow(/must omit values for Exists\/DoesNotExist/);
+    });
+
+    it('should throw on an empty label key in RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({ matchLabels: { '': 'persist' } }) });
+        }).toThrow(/invalid Kubernetes label key/);
+    });
+
+    it('should throw on a syntactically invalid label key in RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({ matchLabels: { '-app': 'persist' } }) });
+        }).toThrow(/invalid Kubernetes label key/);
+    });
+
+    it('should parse a label key whose DNS prefix segments are 63 characters', () => {
+        const segment = 'a'.repeat(63);
+        const selector = { matchLabels: { [`${segment}.io/app`]: 'persist' } };
+        const res = parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify(selector) });
+        expect(res.RUNNER_EGRESS_NANGO_POD_SELECTOR).toEqual(selector);
+    });
+
+    it('should throw when a label-key prefix has a DNS segment longer than 63 characters', () => {
+        const segment = 'a'.repeat(64);
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({ matchLabels: { [`${segment}.io/app`]: 'persist' } }) });
+        }).toThrow(/invalid Kubernetes label key/);
+    });
+
+    it('should throw on a syntactically invalid label value in RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({ matchLabels: { app: 'persist!' } }) });
+        }).toThrow(/invalid Kubernetes label value/);
+    });
+
+    it('should throw on an invalid matchExpression key in RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, {
+                RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({
+                    matchExpressions: [{ key: 'not a key', operator: 'In', values: ['persist'] }]
+                })
+            });
+        }).toThrow(/invalid Kubernetes label key/);
+    });
+
+    it('should throw on an invalid matchExpression value in RUNNER_EGRESS_NANGO_POD_SELECTOR', () => {
+        expect(() => {
+            parseEnvs(ENVS, {
+                RUNNER_EGRESS_NANGO_POD_SELECTOR: JSON.stringify({
+                    matchExpressions: [{ key: 'app', operator: 'In', values: ['persist!'] }]
+                })
+            });
+        }).toThrow(/invalid Kubernetes label value/);
+    });
+
+    it('should default RUNNER_EGRESS_NANGO_PORTS to 80', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.RUNNER_EGRESS_NANGO_PORTS).toEqual([80]);
+    });
+
+    it('should parse a comma-separated RUNNER_EGRESS_NANGO_PORTS list', () => {
+        const res = parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_PORTS: '443, 80, 443' });
+        expect(res.RUNNER_EGRESS_NANGO_PORTS).toEqual([80, 443]);
+    });
+
+    it('should throw on an empty RUNNER_EGRESS_NANGO_PORTS list', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_PORTS: ',' });
+        }).toThrow(/at least one port/);
+    });
+
+    it('should throw on an invalid port in RUNNER_EGRESS_NANGO_PORTS', () => {
+        expect(() => {
+            parseEnvs(ENVS, { RUNNER_EGRESS_NANGO_PORTS: '80,not-a-port' });
+        }).toThrow('Invalid port in RUNNER_EGRESS_NANGO_PORTS');
+    });
+
     it('should default NANGO_LOGS_PROVIDER to elasticsearch', () => {
         const res = parseEnvs(ENVS, {});
         expect(res.NANGO_LOGS_PROVIDER).toBe('elasticsearch');
+    });
+
+    it('should accept ec-serverless as NANGO_LOGS_PROVIDER', () => {
+        const res = parseEnvs(ENVS, { NANGO_LOGS_PROVIDER: 'ec-serverless' });
+        expect(res.NANGO_LOGS_PROVIDER).toBe('ec-serverless');
+    });
+
+    it('should throw on an unknown NANGO_LOGS_PROVIDER', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_LOGS_PROVIDER: 'not-a-provider' })).toThrow();
+    });
+
+    it('should default NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS to 90', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS).toBe(90);
+    });
+
+    it('should refuse a NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS below the 90-day floor', () => {
+        expect(parseEnvs(ENVS, { NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS: '90' }).NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS).toBe(90);
+        expect(() => parseEnvs(ENVS, { NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS: '89' })).toThrow();
+        expect(() => parseEnvs(ENVS, { NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS: '0' })).toThrow();
+    });
+
+    it('should default NANGO_LOGS_ES_RETENTION_DAYS to 15', () => {
+        const res = parseEnvs(ENVS, {});
+        expect(res.NANGO_LOGS_ES_RETENTION_DAYS).toBe(15);
+    });
+
+    it('should coerce NANGO_LOGS_ES_RETENTION_DAYS from a numeric string', () => {
+        const res = parseEnvs(ENVS, { NANGO_LOGS_ES_RETENTION_DAYS: '30' });
+        expect(res.NANGO_LOGS_ES_RETENTION_DAYS).toBe(30);
+    });
+
+    it('should throw on a non-positive NANGO_LOGS_ES_RETENTION_DAYS', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_LOGS_ES_RETENTION_DAYS: '0' })).toThrow();
+        expect(() => parseEnvs(ENVS, { NANGO_LOGS_ES_RETENTION_DAYS: '-5' })).toThrow();
+    });
+
+    it('should throw on a non-integer NANGO_LOGS_ES_RETENTION_DAYS', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_LOGS_ES_RETENTION_DAYS: '15.5' })).toThrow();
+    });
+
+    it('should throw on a non-numeric NANGO_LOGS_ES_RETENTION_DAYS', () => {
+        expect(() => parseEnvs(ENVS, { NANGO_LOGS_ES_RETENTION_DAYS: 'abc' })).toThrow();
     });
 
     it('should default NANGO_PROXY_BASE_URL_OVERRIDE_ENABLED to true', () => {
@@ -288,6 +689,70 @@ describe('parse', () => {
         expect(() => {
             parseEnvs(ENVS, { NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST: JSON.stringify([1, 2]) });
         }).toThrow('NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST');
+    });
+
+    describe('EMAIL_PROVIDER', () => {
+        it('should leave EMAIL_PROVIDER undefined when unset, without requiring any provider env', () => {
+            const res = parseEnvs(ENVS, {});
+            expect(res.EMAIL_PROVIDER).toBeUndefined();
+        });
+
+        it('should reject an unknown provider', () => {
+            expect(() => parseEnvs(ENVS, { EMAIL_PROVIDER: 'sendgrid' })).toThrow('EMAIL_PROVIDER');
+        });
+
+        const missingCases = [
+            { provider: 'mailgun', missing: 'MAILGUN_API_KEY' },
+            { provider: 'smtp', missing: 'SMTP_URL' },
+            { provider: 'http', missing: 'EMAIL_HTTP_URL' },
+            { provider: 'ses', missing: 'AWS_REGION' },
+            { provider: 'ses', missing: 'EMAIL_SES_FROM' }
+        ];
+        for (const { provider, missing } of missingCases) {
+            it(`should throw when EMAIL_PROVIDER=${provider} is set without ${missing}`, () => {
+                expect(() => parseEnvs(ENVS, { EMAIL_PROVIDER: provider })).toThrow(`${missing} is required when EMAIL_PROVIDER=${provider}`);
+            });
+        }
+
+        it('should default EMAIL_SES_TIMEOUT_MS to 10 seconds', () => {
+            expect(parseEnvs(ENVS, {}).EMAIL_SES_TIMEOUT_MS).toBe(10_000);
+        });
+
+        it('should parse EMAIL_SES_TIMEOUT_MS and reject non-positive values', () => {
+            expect(parseEnvs(ENVS, { EMAIL_SES_TIMEOUT_MS: '5000' }).EMAIL_SES_TIMEOUT_MS).toBe(5000);
+            expect(() => parseEnvs(ENVS, { EMAIL_SES_TIMEOUT_MS: '0' })).toThrow('EMAIL_SES_TIMEOUT_MS');
+        });
+
+        it('should accept EMAIL_PROVIDER=ses with AWS_REGION and EMAIL_SES_FROM', () => {
+            const res = parseEnvs(ENVS, { EMAIL_PROVIDER: 'ses', AWS_REGION: 'us-east-1', EMAIL_SES_FROM: 'noreply@example.com' });
+            expect(res.EMAIL_PROVIDER).toBe('ses');
+        });
+
+        const unusedHttpCases = ['ses', 'smtp', 'mailgun', 'none'];
+        for (const provider of unusedHttpCases) {
+            it(`should ignore a half-configured HTTP provider when EMAIL_PROVIDER=${provider}`, () => {
+                const res = parseEnvs(ENVS, {
+                    EMAIL_PROVIDER: provider,
+                    EMAIL_HTTP_URL: 'https://api.example.com/send',
+                    AWS_REGION: 'us-east-1',
+                    EMAIL_SES_FROM: 'noreply@example.com',
+                    SMTP_URL: 'smtp://localhost',
+                    MAILGUN_API_KEY: 'key'
+                });
+                expect(res.EMAIL_PROVIDER).toBe(provider);
+            });
+        }
+
+        it('should still require EMAIL_HTTP_BODY when EMAIL_PROVIDER=http', () => {
+            expect(() => parseEnvs(ENVS, { EMAIL_PROVIDER: 'http', EMAIL_HTTP_URL: 'https://api.example.com/send' })).toThrow(
+                'EMAIL_HTTP_BODY is required when EMAIL_HTTP_URL is set'
+            );
+        });
+
+        it('should accept EMAIL_PROVIDER=none without any provider env', () => {
+            const res = parseEnvs(ENVS, { EMAIL_PROVIDER: 'none' });
+            expect(res.EMAIL_PROVIDER).toBe('none');
+        });
     });
 
     describe('EMAIL_HTTP_*', () => {
@@ -406,7 +871,8 @@ describe('parse', () => {
                 NANGO_TASK_DISPATCH_VISIBILITY_TIMEOUT_SECONDS: 30,
                 NANGO_TASK_DISPATCH_CONSUMER_CONCURRENCY: 5,
                 NANGO_TASK_DISPATCH_PUBLISH_BATCH_SIZE: 10,
-                NANGO_TASK_DISPATCH_PUBLISH_CONCURRENCY: 10
+                NANGO_TASK_DISPATCH_PUBLISH_CONCURRENCY: 10,
+                NANGO_TASK_DISPATCH_TASK_CAP_DEFER_MS: 15_000
             });
             expect(res.NANGO_TASK_DISPATCH_QUEUE_URL).toBeUndefined();
             expect(res.NANGO_TASK_DISPATCH_DLQ_URL).toBeUndefined();

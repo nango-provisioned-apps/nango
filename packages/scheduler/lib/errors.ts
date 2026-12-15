@@ -1,3 +1,19 @@
+export class TaskCapExceededError extends Error {
+    public readonly groupKey: string;
+    public readonly cap: number;
+
+    constructor({ groupKey, cap }: { groupKey: string; cap: number }) {
+        super(`Task cap of ${cap} exceeded for group '${groupKey}'`);
+        this.name = 'TaskCapExceededError';
+        this.groupKey = groupKey;
+        this.cap = cap;
+    }
+}
+
+export function isTaskCapExceededError(err: unknown): boolean {
+    return err instanceof TaskCapExceededError;
+}
+
 export class DuplicateTaskNameError extends Error {
     constructor() {
         super('Task with this name already exists');
@@ -7,6 +23,17 @@ export class DuplicateTaskNameError extends Error {
 
 export function isDuplicateTaskNameError(err: unknown): boolean {
     return err instanceof DuplicateTaskNameError;
+}
+
+export class DuplicateScheduleNameError extends Error {
+    constructor(scheduleName: string) {
+        super(`Schedule '${scheduleName}' already exists`);
+        this.name = 'DuplicateScheduleNameError';
+    }
+}
+
+export function isDuplicateScheduleNameError(err: unknown): boolean {
+    return err instanceof DuplicateScheduleNameError;
 }
 
 export class ScheduleTaskAlreadyRunningError extends Error {

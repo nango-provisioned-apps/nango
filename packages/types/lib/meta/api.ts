@@ -1,5 +1,18 @@
+import type { SignupAcquisition } from '../account/acquisition.js';
 import type { ApiEndpoint, ApiError } from '../api.js';
 import type { DBEnvironment } from '../environment/db.js';
+
+export type ApiEnvironmentSummary = Pick<DBEnvironment, 'id' | 'account_id' | 'name' | 'is_production'>;
+
+export type AccountGroupProperties = SignupAcquisition & {
+    name?: string;
+    plan?: string;
+    created_date?: string;
+    is_internal?: boolean;
+    discovery_source?: string;
+};
+
+export type AgentPlaygroundAvailability = 'enabled' | 'not_available' | 'not_set_up';
 
 export type GetMeta = ApiEndpoint<{
     Audit: { kind: 'no-audit'; reason: 'non-auditable' };
@@ -9,13 +22,19 @@ export type GetMeta = ApiEndpoint<{
     Error: ApiError<'user_not_found'>;
     Success: {
         data: {
-            environments: Pick<DBEnvironment, 'name' | 'is_production'>[];
+            environments: ApiEnvironmentSummary[];
             version: string;
             baseUrl: string;
             debugMode: boolean;
-            gettingStartedClosed: boolean;
-            // Whether the audit trail is enabled for this account (per-account rollout flag); gates the dashboard UI.
+            /** Getting started was hidden for the whole account */
+            gettingStartedDismissed: boolean;
+            // Whether this account can reach its own trail; gates the dashboard UI.
             auditTrail: boolean;
+            // Whether actions are always enabled. Gates the actions status column.
+            toolsCatalog: boolean;
+            accountGroup: AccountGroupProperties;
+            agentPlayground: AgentPlaygroundAvailability;
+            hasBaa: boolean;
         };
     };
 }>;

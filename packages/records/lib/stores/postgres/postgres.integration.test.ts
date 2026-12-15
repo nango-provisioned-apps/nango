@@ -8,6 +8,7 @@ import { Cursor } from '../../cursor.js';
 import { envs } from '../../env.js';
 import { formatRecords } from '../../helpers/format.js';
 import { decryptRecordData, encryptRecords } from '../../utils/encryption.js';
+import { makePostgresConfig } from './config.js';
 import { incrCount, PostgresStore } from './postgres.js';
 import { testConfig } from './tests/helpers.js';
 
@@ -143,6 +144,27 @@ describe('PostgresStore', () => {
     });
 
     describe('upserting records', () => {
+        it('stores and updates records that belong to no sync', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const upsert = async (records: UnencryptedRecordData[]) => {
+                const formatted = formatRecords({ data: records, connectionId, model, syncJobId: 0 });
+                if (formatted.isErr()) {
+                    throw formatted.error;
+                }
+                return (await store.upsert({ records: formatted.value, connectionId, environmentId, model })).unwrap();
+            };
+
+            await expect(upsert([{ id: '1', name: 'John Doe' }])).resolves.toMatchObject({ addedKeys: ['1'] });
+            await expect(upsert([{ id: '1', name: 'Jane Doe' }])).resolves.toMatchObject({ updatedKeys: ['1'] });
+
+            await expect(db(RECORDS_TABLE).where({ connection_id: connectionId, model }).select('external_id', 'sync_id')).resolves.toStrictEqual([
+                { external_id: '1', sync_id: null }
+            ]);
+            await expect(fromDb(connectionId, model, '1')).resolves.toMatchObject({ decrypted: { id: '1', name: 'Jane Doe' } });
+        });
+
         describe('should respect merging strategy', () => {
             it('when strategy = override', async () => {
                 const connectionId = rnd.number();
@@ -701,6 +723,31 @@ describe('PostgresStore', () => {
     });
 
     describe('getRecords', () => {
+        it('Should read from the primary when asked to skip the replica', async () => {
+            // The replica points at a schema without the records tables, so only a read on the primary succeeds.
+            const replicaConfig = makePostgresConfig({
+                databaseUrl: envs.RECORDS_DATABASE_URL!,
+                schema: 'records_replica_without_tables',
+                statementTimeout: envs.RECORDS_DATABASE_STATEMENT_TIMEOUT_MS,
+                ssl: envs.RECORDS_DATABASE_SSL,
+                applicationName: 'tests-replica',
+                pool: { min: 0, max: 1 }
+            });
+            const replicatedStore = new PostgresStore(testConfig, replicaConfig);
+            try {
+                const { connectionId, model } = await upsertNRecords(2);
+
+                const fromReplica = await replicatedStore.getRecords({ connectionId, model });
+                expect(fromReplica.isErr()).toBe(true);
+
+                const fromPrimary = await replicatedStore.getRecords({ connectionId, model, readFromPrimary: true });
+                expect(fromPrimary.unwrap().records).toHaveLength(2);
+                expect(fromPrimary.unwrap().records[0]).toMatchObject({ name: expect.stringContaining('record') });
+            } finally {
+                await replicatedStore.close();
+            }
+        });
+
         it('Should retrieve records', async () => {
             const n = 10;
             const { connectionId, model } = await upsertNRecords(n);
@@ -1175,6 +1222,72 @@ describe('PostgresStore', () => {
 
             const finalStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
             expect(finalStats[model]?.count).toBe(1); // only the last record should remain
+        });
+
+        it('should invoke onProgress once per processed batch with a running total, including the trailing empty batch', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const syncId = uuid.v4();
+            const count = 9;
+
+            const records = Array.from({ length: count }, (_, i) => ({ id: `${i}`, name: `record ${i}` }));
+            await upsertRecords({ records, connectionId, environmentId, model, syncId, syncJobId: 1 });
+
+            const progressUpdates: { deleted: number }[] = [];
+            const deletedIds = (
+                await store.deleteOutdatedRecords({
+                    environmentId,
+                    connectionId,
+                    model,
+                    generation: 2,
+                    batchSize: 3,
+                    onProgress: (progress) => {
+                        progressUpdates.push(progress);
+                    }
+                })
+            ).unwrap();
+
+            expect(deletedIds).toHaveLength(count);
+            expect(progressUpdates).toEqual([
+                { deleted: 3, page: 1 },
+                { deleted: 6, page: 2 },
+                { deleted: 9, page: 3 },
+                { deleted: 9, page: 4 }
+            ]);
+        });
+
+        it('should report progress for pages that examine candidates but delete nothing', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const syncId = uuid.v4();
+
+            const records = Array.from({ length: 9 }, (_, i) => ({ id: `${i}`, name: `record ${i}` }));
+            await upsertRecords({ records, connectionId, environmentId, model, syncId, syncJobId: 1 });
+            await upsertRecords({ records, connectionId, environmentId, model, syncId, syncJobId: 2 });
+
+            const progressUpdates: { deleted: number; page: number }[] = [];
+            const deletedIds = (
+                await store.deleteOutdatedRecords({
+                    environmentId,
+                    connectionId,
+                    model,
+                    generation: 2,
+                    batchSize: 3,
+                    onProgress: (progress) => {
+                        progressUpdates.push(progress);
+                    }
+                })
+            ).unwrap();
+
+            expect(deletedIds).toHaveLength(0);
+            expect(progressUpdates).toEqual([
+                { deleted: 0, page: 1 },
+                { deleted: 0, page: 2 },
+                { deleted: 0, page: 3 },
+                { deleted: 0, page: 4 }
+            ]);
         });
 
         it('should update record counts correctly', async () => {
@@ -1682,6 +1795,144 @@ describe('PostgresStore', () => {
             // Size should remain unchanged
             const statsAfterDryRun = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
             expect(statsAfterDryRun[model]?.size_bytes).toBe(initialSize);
+        });
+
+        it('should invoke onProgress once per non-empty batch with a running total', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const syncId = uuid.v4();
+            const count = 9;
+
+            const records = Array.from({ length: count }, (_, i) => ({ id: `${i}`, name: `record ${i}` }));
+            await upsertRecords({ records, connectionId, environmentId, model, syncId });
+
+            const progressUpdates: { deleted: number; page: number }[] = [];
+            const deleted = (
+                await store.deleteRecords({
+                    connectionId,
+                    environmentId,
+                    model,
+                    mode: 'hard',
+                    batchSize: 3,
+                    onProgress: (progress) => {
+                        progressUpdates.push(progress);
+                    }
+                })
+            ).unwrap();
+
+            expect(deleted.count).toBe(count);
+            // Matches deleteOutdatedRecords: onProgress fires once per iteration, including the
+            // trailing batch that finds nothing left to delete (which is what ends the loop).
+            expect(progressUpdates).toEqual([
+                { deleted: 3, page: 1 },
+                { deleted: 6, page: 2 },
+                { deleted: 9, page: 3 },
+                { deleted: 9, page: 4 }
+            ]);
+        });
+
+        it('should invoke onProgress once for the empty batch when there is nothing to delete', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+
+            const progressUpdates: { deleted: number; page: number }[] = [];
+            const deleted = (
+                await store.deleteRecords({
+                    connectionId,
+                    environmentId,
+                    model,
+                    mode: 'hard',
+                    onProgress: (progress) => {
+                        progressUpdates.push(progress);
+                    }
+                })
+            ).unwrap();
+
+            expect(deleted.count).toBe(0);
+            expect(progressUpdates).toEqual([{ deleted: 0, page: 1 }]);
+        });
+
+        it('should subtract the exact size of hard deleted records across batches', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const syncId = uuid.v4();
+
+            const records = [
+                { id: '1', name: 'John Doe' },
+                { id: '2', name: 'Jane Doe', role: 'admin' },
+                { id: '3', name: 'Max Doe', tags: ['a', 'b', 'c'] },
+                { id: '4', name: 'Mike Doe' },
+                { id: '5', name: 'Alice Doe', bio: 'x'.repeat(200) }
+            ];
+            await upsertRecords({ records, connectionId, environmentId, model, syncId });
+
+            const sizes = await recordSizes(connectionId, model);
+            const initialStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
+            const initialSize = initialStats[model]?.size_bytes || 0;
+
+            const deleted = (await store.deleteRecords({ connectionId, environmentId, model, mode: 'hard', limit: 4, batchSize: 2 })).unwrap();
+            expect(deleted.count).toBe(4);
+
+            const deletedSize = sizes.slice(0, 4).reduce((acc, r) => acc + r.size, 0);
+            const finalStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
+            expect(finalStats[model]?.count).toBe(1);
+            expect(finalStats[model]?.size_bytes).toBe(initialSize - deletedSize);
+        });
+
+        it('should subtract the exact size of hard deleted legacy records', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const syncId = uuid.v4();
+
+            const records = [
+                { id: '1', name: 'John Doe' },
+                { id: '2', name: 'Jane Doe', role: 'admin' },
+                { id: '3', name: 'Max Doe' }
+            ];
+            await insertLegacyRecords({ records, connectionId, environmentId, model, syncId });
+
+            const sizes = await recordSizes(connectionId, model);
+            const initialStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
+            const initialSize = initialStats[model]?.size_bytes || 0;
+
+            const deleted = (await store.deleteRecords({ connectionId, environmentId, model, mode: 'hard', limit: 2, batchSize: 1 })).unwrap();
+            expect(deleted.count).toBe(2);
+
+            const deletedSize = sizes.slice(0, 2).reduce((acc, r) => acc + r.size, 0);
+            const finalStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
+            expect(finalStats[model]?.count).toBe(1);
+            expect(finalStats[model]?.size_bytes).toBe(initialSize - deletedSize);
+        });
+
+        it('should subtract the exact size of pruned records and keep the count', async () => {
+            const connectionId = rnd.number();
+            const environmentId = rnd.number();
+            const model = rnd.string();
+            const syncId = uuid.v4();
+
+            const records = [
+                { id: '1', name: 'John Doe' },
+                { id: '2', name: 'Jane Doe', role: 'admin' },
+                { id: '3', name: 'Max Doe', tags: ['a', 'b', 'c'] },
+                { id: '4', name: 'Mike Doe' }
+            ];
+            await upsertRecords({ records, connectionId, environmentId, model, syncId });
+
+            const sizes = await recordSizes(connectionId, model);
+            const initialStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
+            const initialSize = initialStats[model]?.size_bytes || 0;
+
+            const pruned = (await store.deleteRecords({ connectionId, environmentId, model, mode: 'prune', limit: 3, batchSize: 2 })).unwrap();
+            expect(pruned.count).toBe(3);
+
+            const prunedSize = sizes.slice(0, 3).reduce((acc, r) => acc + r.size, 0);
+            const finalStats = (await store.getCountsByModel({ connectionId, environmentId })).unwrap();
+            expect(finalStats[model]?.count).toBe(records.length);
+            expect(finalStats[model]?.size_bytes).toBe(initialSize - prunedSize);
         });
     });
 
@@ -2420,6 +2671,19 @@ async function insertLegacyRecords({
         .insert({ connection_id: connectionId, environment_id: environmentId, model, count: encrypted.length, size_bytes: parseInt(total_size) })
         .onConflict(['environment_id', 'connection_id', 'model'])
         .merge(['count', 'size_bytes']);
+}
+
+// size of each record in deletion order, using the same size expression as deleteRecords with a plain join
+async function recordSizes(connectionId: number, model: string): Promise<{ id: string; size: number }[]> {
+    const res = await db.raw<{ rows: { id: string; size: number }[] }>(
+        `SELECT r.id, COALESCE(pg_column_size(r.json), r.size_bytes, pg_column_size(d.data), 0)::int AS size
+         FROM ?? r
+         LEFT JOIN ?? d ON d.connection_id = r.connection_id AND d.model = r.model AND d.id = r.id
+         WHERE r.connection_id = ? AND r.model = ?
+         ORDER BY r.updated_at ASC, r.id ASC`,
+        [RECORDS_TABLE, RECORDS_DATA_TABLE, connectionId, model]
+    );
+    return res.rows;
 }
 
 async function fromDbLegacy(

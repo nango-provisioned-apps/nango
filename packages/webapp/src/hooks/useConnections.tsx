@@ -1,9 +1,9 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import useSWR from 'swr';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMemo } from 'react';
 
-import { APIError, apiFetch, swrFetcher } from '../utils/api';
+import { APIError, apiFetch } from '../utils/api';
+import { useUser } from './useUser';
 
-import type { SWRError } from '../utils/api';
 import type {
     DeleteConnection,
     GetConnection,
@@ -13,9 +13,8 @@ import type {
     PostConnectionMetadata,
     PostConnectionRefresh
 } from '@nangohq/types';
-import type { Cache, useSWRConfig } from 'swr';
 
-export function useConnections(queries: Omit<GetConnections['Querystring'], 'page'>) {
+export function useConnections(queries: Omit<GetConnections['Querystring'], 'page'>, { enabled = true }: { enabled?: boolean } = {}) {
     return useInfiniteQuery<GetConnections['Success'], APIError>({
         queryKey: ['connections', 'list', queries],
         queryFn: async ({ pageParam = 0 }): Promise<GetConnections['Success']> => {
@@ -25,6 +24,9 @@ export function useConnections(queries: Omit<GetConnections['Querystring'], 'pag
             }
             if (queries.search) {
                 usp.set('search', queries.search);
+            }
+            if (queries.endUserEmail) {
+                usp.set('endUserEmail', queries.endUserEmail);
             }
             if (queries.integrationIds && queries.integrationIds.length > 0) {
                 usp.append('integrationIds', queries.integrationIds.join(','));
@@ -58,29 +60,39 @@ export function useConnections(queries: Omit<GetConnections['Querystring'], 'pag
             return allPages.length;
         },
         initialPageParam: 0,
-        enabled: Boolean(queries.env)
+        enabled: enabled && Boolean(queries.env)
     });
 }
 
-export function clearConnectionsCache(cache: Cache, mutate: ReturnType<typeof useSWRConfig>['mutate']) {
-    for (const key of cache.keys()) {
-        if (key.includes('/api/v1/connections')) {
-            void mutate(key, undefined);
-            cache.delete(key);
-        }
-    }
+export function useOwnTestConnections(env: string, integrationIds: string[] | null) {
+    const { user } = useUser();
+    const email = user?.email;
+    const enabled = Boolean(email) && integrationIds !== null && integrationIds.length > 0;
+    const { data, isPending } = useConnections({ env, integrationIds: integrationIds ?? [], endUserEmail: email }, { enabled });
+    const connections = useMemo(() => data?.pages[0]?.data ?? [], [data]);
+
+    return { connections, isPending: enabled && isPending };
 }
 
 export function useConnectionsCount(env: string) {
-    const { data, error, mutate } = useSWR<GetConnectionsCount['Success'], SWRError<GetConnectionsCount['Errors']>>(
-        `/api/v1/connections/count?env=${env}`,
-        swrFetcher,
-        { refreshInterval: 10000, keepPreviousData: true }
-    );
+    const { data, error, isLoading, isPlaceholderData, refetch } = useQuery<GetConnectionsCount['Success'], APIError>({
+        queryKey: ['connections', 'count', env],
+        queryFn: async (): Promise<GetConnectionsCount['Success']> => {
+            const res = await apiFetch(`/api/v1/connections/count?env=${env}`);
 
-    const loading = !data && !error;
+            const json = (await res.json()) as GetConnectionsCount['Reply'];
+            if (!res.ok || 'error' in json) {
+                throw new APIError({ res, json });
+            }
 
-    return { loading, error: error?.json, data, mutate };
+            return json;
+        },
+        enabled: Boolean(env),
+        refetchInterval: 10000,
+        placeholderData: keepPreviousData
+    });
+
+    return { loading: isLoading, error: error?.json, data, isPlaceholderData, refetch };
 }
 
 export function useConnection(queries: GetConnection['Querystring'], params: GetConnection['Params']) {

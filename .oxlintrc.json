@@ -176,6 +176,7 @@
                                     "Button",
                                     "IconButton",
                                     "Badge",
+                                    "SplitBadge",
                                     "Card",
                                     "CardHeader",
                                     "CardTitle",
@@ -188,7 +189,17 @@
                                     "DialogFooter",
                                     "AlertDialogHeader",
                                     "AlertDialogMedia",
-                                    "AlertDialogFooter"
+                                    "AlertDialogFooter",
+                                    "Alert",
+                                    "AlertTitle",
+                                    "AlertDescription",
+                                    "AlertActions",
+                                    "AlertButton",
+                                    "SegmentedControl",
+                                    "SegmentedControlItem",
+                                    "SecretInput",
+                                    "TooltipContent",
+                                    "FilterTrigger"
                                 ],
                                 "message": "Don't override design-system styles via className — use variant/size props or wrap for layout. Guide: http://storybook.nango.dev/?path=/docs/design-system-guide-styling-customization--docs"
                             },
@@ -198,6 +209,7 @@
                                     "Button",
                                     "IconButton",
                                     "Badge",
+                                    "SplitBadge",
                                     "Card",
                                     "CardHeader",
                                     "CardTitle",
@@ -210,7 +222,17 @@
                                     "DialogFooter",
                                     "AlertDialogHeader",
                                     "AlertDialogMedia",
-                                    "AlertDialogFooter"
+                                    "AlertDialogFooter",
+                                    "Alert",
+                                    "AlertTitle",
+                                    "AlertDescription",
+                                    "AlertActions",
+                                    "AlertButton",
+                                    "SegmentedControl",
+                                    "SegmentedControlItem",
+                                    "SecretInput",
+                                    "TooltipContent",
+                                    "FilterTrigger"
                                 ],
                                 "message": "Don't override design-system styles via the style prop — use variant/size props or wrap for layout. Guide: http://storybook.nango.dev/?path=/docs/design-system-guide-styling-customization--docs"
                             }

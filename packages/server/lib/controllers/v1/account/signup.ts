@@ -3,13 +3,17 @@ import crypto from 'crypto';
 import * as z from 'zod';
 
 import db from '@nangohq/database';
-import { acceptInvitation, accountService, getInvitation, pbkdf2, userService } from '@nangohq/shared';
-import { flagHasUsage, PBKDF2_ITERATIONS, report, requireEmptyQuery, zodErrorToHTTP } from '@nangohq/utils';
+import { acceptInvitation, accountService, getInvitation, pbkdf2, userService, validateInvitation } from '@nangohq/shared';
+import { flagHasUsage, PBKDF2_ITERATIONS, requireEmptyQuery, zodErrorToHTTP } from '@nangohq/utils';
 
 import { envs } from '../../../env.js';
 import { sendVerificationEmail } from '../../../helpers/email.js';
+import { identifyAccountMembership } from '../../../services/accountAnalytics.service.js';
 import { asyncWrapper } from '../../../utils/asyncWrapper.js';
-import { linkBillingCustomer, linkBillingFreeSubscription } from '../../../utils/billing.js';
+import { linkNewTeamToBilling } from '../../../utils/billing.js';
+import { isDisposableEmail } from '../../../utils/disposableEmail.js';
+import { signupAcquisitionSchema } from '../../../utils/signupAcquisition.js';
+import { signupAdvertisingFromRequest } from '../../../utils/signupAdvertising.js';
 
 import type { DBTeam, PostSignup, Role } from '@nangohq/types';
 
@@ -27,7 +31,8 @@ const validation = z
         password: passwordSchema,
         name: z.string(),
         token: z.string().uuid().optional(),
-        foundUs: z.string().optional()
+        foundUs: z.string().optional(),
+        acquisition: signupAcquisitionSchema
     })
     .strict();
 
@@ -46,7 +51,13 @@ export const signup = asyncWrapper<PostSignup>(async (req, res) => {
         return;
     }
 
-    const { email, password, name, token, foundUs }: PostSignup['Body'] = val.data;
+    const { email, password, name, token, foundUs, acquisition }: PostSignup['Body'] = val.data;
+
+    // Before the user lookup, so an unverified disposable signup can't get a fresh verification email.
+    if (!token && envs.AUTH_ALLOW_SIGNUP && isDisposableEmail(email)) {
+        res.status(400).send({ error: { code: 'disposable_email', message: 'Please sign up with a permanent email address.' } });
+        return;
+    }
 
     const existingUser = await userService.getUserByEmail(email);
     if (existingUser) {
@@ -72,19 +83,19 @@ export const signup = asyncWrapper<PostSignup>(async (req, res) => {
     let invitationRole: Role = envs.DEFAULT_USER_ROLE;
     if (token) {
         // Invitation signup
-        const validToken = await getInvitation(token);
-        if (!validToken) {
-            res.status(400).send({ error: { code: 'invalid_invite_token', message: 'The token used was found to be invalid.' } });
+        const invitation = validateInvitation(await getInvitation(token), email);
+        if (invitation.isErr()) {
+            res.status(400).send({ error: { code: invitation.error.code, message: invitation.error.message } });
             return;
         }
 
-        account = await accountService.getAccountById(db.knex, validToken.account_id);
+        account = await accountService.getAccountById(db.knex, invitation.value.account_id);
         if (!account) {
             res.status(500).send({ error: { code: 'server_error', message: 'Failed to get team' } });
             return;
         }
 
-        invitationRole = validToken.role;
+        invitationRole = invitation.value.role;
         await acceptInvitation(token);
     } else {
         if (!envs.AUTH_ALLOW_SIGNUP) {
@@ -93,7 +104,7 @@ export const signup = asyncWrapper<PostSignup>(async (req, res) => {
         }
 
         // Regular account
-        account = await accountService.createAccount({ name, email, foundUs });
+        account = await accountService.createAccount({ name, email, foundUs, acquisition, advertising: signupAdvertisingFromRequest(req, email) });
         if (!account) {
             res.status(500).send({
                 error: { code: 'error_creating_account', message: 'There was a problem creating the account. Please reach out to support.' }
@@ -118,17 +129,10 @@ export const signup = asyncWrapper<PostSignup>(async (req, res) => {
         res.status(500).send({ error: { code: 'error_creating_user', message: 'There was a problem creating the user. Please reach out to support.' } });
         return;
     }
+    void identifyAccountMembership(account.id);
 
     if (!token && flagHasUsage) {
-        const linkOrbCustomerRes = await linkBillingCustomer(account, user);
-        if (linkOrbCustomerRes.isErr()) {
-            report(linkOrbCustomerRes.error);
-        } else {
-            const linkOrbSubscriptionRes = await linkBillingFreeSubscription(account);
-            if (linkOrbSubscriptionRes.isErr()) {
-                report(linkOrbSubscriptionRes.error);
-            }
-        }
+        await linkNewTeamToBilling(account, user);
     }
 
     // Ask for email validation if not coming from an invitation

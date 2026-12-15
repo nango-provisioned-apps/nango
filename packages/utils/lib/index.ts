@@ -1,6 +1,5 @@
 export * from './roles.js';
 export * from './api-key-authorization.js';
-export * from './api-key-scopes.js';
 export * from './cli-telemetry-events.js';
 export * from './environment/constants.js';
 export * from './environment/detection.js';
@@ -35,6 +34,8 @@ export * from './frequency.js';
 export * from './map.js';
 export * from './daemon.js';
 export * from './batcher.js';
+export * from './clickhouse.js';
 export * from './checkpoint/checkpoint.js';
 export * from './proxy/baseUrlOverrideDenylist.js';
 export * from './runWithConcurrencyLimit.js';
+export * from './uuid.js';

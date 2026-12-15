@@ -4,6 +4,7 @@ import db from '@nangohq/database';
 import { defaultOperationExpiration, endUserToMeta, logContextGetter } from '@nangohq/logs';
 import {
     configService,
+    ConnectionCreationCappedError,
     connectionService,
     errorManager,
     ErrorSourceEnum,
@@ -27,7 +28,7 @@ import { hmacCheck } from '../../utils/hmac.js';
 
 import type { LogContext } from '@nangohq/logs';
 import type { Config as ProviderConfig } from '@nangohq/shared';
-import type { PostPublicJwtAuthorization, ProviderJwt } from '@nangohq/types';
+import type { Metadata, PostPublicJwtAuthorization, ProviderJwt } from '@nangohq/types';
 import type { NextFunction } from 'express';
 
 const bodyValidation = z.looseObject({});
@@ -75,6 +76,7 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
     const queryString: PostPublicJwtAuthorization['Querystring'] = queryStringVal.data;
     const { providerConfigKey }: PostPublicJwtAuthorization['Params'] = paramVal.data;
     const connectionConfig = resolveConnectionConfig({ params: queryString.params, connectSession, providerConfigKey });
+    let metadata: Metadata = {};
     const webhookUrlOverride = resolveOutboundWebhookUrlOverride({ connectSession });
     let connectionId = queryString.connection_id || connectionService.generateConnectionId();
     const hmac = 'hmac' in queryString ? queryString.hmac : undefined;
@@ -145,6 +147,7 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
                 return;
             }
             connectionId = connection?.connection_id;
+            metadata = connection.metadata ?? {};
         }
 
         await logCtx.enrichOperation({ integrationId: config.id!, integrationName: config.unique_key, providerName: config.provider });
@@ -181,7 +184,7 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
             credentials,
             connectionConfig,
             webhookUrlOverride,
-            metadata: {},
+            metadata,
             config,
             environment,
             tags: connectSession?.tags
@@ -197,6 +200,7 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
             connection: updatedConnection.connection,
             config,
             account,
+            environment,
             logCtx
         });
 
@@ -233,6 +237,18 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
         void logCtx.info('JWT connection creation was successful');
         await logCtx.success();
 
+        req.audit = {
+            ...req.audit,
+            connectionUpsert: {
+                operation: updatedConnection.operation,
+                connectionId: updatedConnection.connection.connection_id,
+                providerConfigKey: updatedConnection.connection.provider_config_key,
+                account: { id: account.id, uuid: account.uuid },
+                environment: { uuid: environment.uuid, name: environment.name },
+                endUser: res.locals.endUser
+            }
+        };
+
         void connectionCreatedHook(
             {
                 connection: updatedConnection.connection,
@@ -247,7 +263,12 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
             logContextGetter
         );
 
-        metrics.increment(metrics.Types.AUTH_SUCCESS, 1, { auth_mode: provider.auth_mode, provider: config.provider });
+        metrics.increment(metrics.Types.AUTH_SUCCESS, 1, {
+            auth_mode: provider.auth_mode,
+            provider: config.provider,
+            providerConfigKey: config.unique_key,
+            environmentId: environment.id
+        });
 
         res.status(200).send({ connectionId, providerConfigKey });
     } catch (err) {
@@ -279,8 +300,16 @@ export const postPublicJwtAuthorization = asyncWrapperWithEnvironment<PostPublic
             metadata: { providerConfigKey, connectionId }
         });
 
-        metrics.increment(metrics.Types.AUTH_FAILURE, 1, { auth_mode: 'JWT', ...(config ? { provider: config.provider } : {}) });
+        metrics.increment(metrics.Types.AUTH_FAILURE, 1, {
+            auth_mode: 'JWT',
+            ...(config ? { provider: config.provider, providerConfigKey: config.unique_key } : {}),
+            environmentId: environment.id
+        });
 
+        if (err instanceof ConnectionCreationCappedError) {
+            res.status(err.status).send({ error: { code: 'resource_capped', message: err.message } });
+            return;
+        }
         next(err);
     }
 });

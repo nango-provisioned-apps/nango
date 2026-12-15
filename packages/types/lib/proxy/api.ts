@@ -1,9 +1,25 @@
+import type { ApiKeyPrincipal } from '../api-keys/auth.js';
 import type { AllAuthCredentials } from '../auth/api.js';
 import type { DBConnectionDecrypted } from '../connection/db.js';
 import type { DBIntegrationDecrypted } from '../integration/db.js';
 import type { HTTP_METHOD } from '../nangoYaml/index.js';
 import type { Provider } from '../providers/provider.js';
-import type { AxiosResponse } from 'axios';
+import type { HttpResponse } from '../runner/sdk/http.js';
+
+export type ProxyErrorCode =
+    | 'missing_api_url'
+    | 'missing_provider'
+    | 'unsupported_auth'
+    | 'unknown_provider'
+    | 'unsupported_provider'
+    | 'invalid_proxy_url'
+    | 'invalid_query_params'
+    | 'unknown_error'
+    | 'failed_to_get_connection'
+    | 'invalid_certificate_or_key_format'
+    | 'proxy_redirect_to_denied_host'
+    | 'base_url_override_disabled'
+    | 'base_url_override_not_allowed';
 
 export interface ProxyFile {
     fieldname: string;
@@ -49,7 +65,7 @@ export interface BaseProxyConfiguration {
 
 export interface UserProvidedProxyConfiguration extends BaseProxyConfiguration {
     decompress?: boolean | string;
-    method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'get' | 'post' | 'patch' | 'put' | 'delete';
+    method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' | 'PROPFIND' | 'REPORT' | 'get' | 'post' | 'patch' | 'put' | 'delete' | 'propfind' | 'report';
     paginate?: Partial<CursorPagination> | Partial<LinkPagination> | Partial<OffsetPagination>;
 }
 
@@ -58,7 +74,7 @@ export type ConnectionForProxy = Pick<DBConnectionDecrypted, 'connection_id' | '
 };
 export type IntegrationConfigForProxy = Pick<DBIntegrationDecrypted, 'oauth_client_id' | 'oauth_client_secret' | 'custom'>;
 
-export interface ApplicationConstructedProxyConfiguration extends BaseProxyConfiguration {
+export interface ApplicationConstructedProxyConfiguration extends BaseProxyConfiguration, InternalProxyConfiguration {
     decompress: boolean;
     method: HTTP_METHOD;
     providerName: string;
@@ -69,6 +85,13 @@ export type ResponseType = 'arraybuffer' | 'blob' | 'document' | 'json' | 'text'
 
 export interface InternalProxyConfiguration {
     providerName: string;
+    /** Only set for customer API/MCP proxy requests or calls from deployed code. */
+    monitoringContext?: {
+        accountId: number;
+        environmentId: number;
+        apiKey?: ApiKeyPrincipal | undefined;
+        callsite: 'proxy' | 'sdk';
+    };
 }
 
 export interface RetryHeaderConfig {
@@ -94,7 +117,7 @@ export interface PaginationBase {
     response_path?: string;
     limit_name_in_request: string;
     in_body?: boolean;
-    on_page?: (paginationState: { nextPageParam?: string | number | undefined; response: AxiosResponse }) => Promise<void>;
+    on_page?: (paginationState: { nextPageParam?: string | number | undefined; response: HttpResponse<any> }) => Promise<void>;
 }
 
 export type Pagination = CursorPagination | LinkPagination | OffsetPagination;

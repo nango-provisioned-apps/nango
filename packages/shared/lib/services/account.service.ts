@@ -5,6 +5,7 @@ import { envs } from '../env.js';
 import { LogActionEnum } from '../models/Telemetry.js';
 import { getEncryptionManager } from '../utils/encryption.manager.js';
 import errorManager, { ErrorSourceEnum } from '../utils/error.manager.js';
+import { productTracking } from '../utils/productTracking.js';
 import environmentService from './environment.service.js';
 import { plansList } from './plans/definitions.js';
 import { createPlan } from './plans/plans.js';
@@ -28,8 +29,11 @@ import type {
     DBPlan,
     DBTeam,
     DBUser,
+    EnvironmentWithoutSecrets,
     PersistAuthContext,
-    Result
+    Result,
+    SignupAcquisition,
+    SignupAdvertising
 } from '@nangohq/types';
 
 const hashLocalCache = new FixedSizeMap<string, string>(10_000);
@@ -67,36 +71,102 @@ class ShadowAuthCache {
 
 const customerKeyShadowCache = new ShadowAuthCache('customer_key', envs.AUTH_SHADOW_CACHE_TTL_MS);
 
-/**
- * In-process cache of the persist auth context, keyed by the secret's hash. The cached
- * PersistAuthContext holds no secret material (account/environment ids, environment name,
- * and a few plan fields), so the only trade-off is staleness: a served entry can be up to
- * the TTL old, delaying visibility of revoked keys, deleted environments, and plan changes.
- * Enable/disable and TTL are configured via AUTH_PERSIST_CONTEXT_CACHE_* (see parse.ts).
- */
-class PersistAuthContextCache {
-    // TTL is a startup config; the enabled flag is read per-call so it can be toggled at runtime.
-    private cache = new TTLFixedSizeMap<string, PersistAuthContext>(10_000, envs.AUTH_PERSIST_CONTEXT_CACHE_TTL_MS);
+export interface TaskTokenAccountContext {
+    account: DBTeam;
+    environment: EnvironmentWithoutSecrets;
+    plan: DBPlan | null;
+}
 
-    get(hash: string): PersistAuthContext | undefined {
-        if (!envs.AUTH_PERSIST_CONTEXT_CACHE_ENABLED) {
+/**
+ * In-process cache of an auth context. Each instance has its own enabled flag, read per call so it
+ * can be toggled at runtime. TTL is a startup config shared with the persist cache. The only
+ * trade-off is staleness: a served entry can be up to the TTL old.
+ */
+class AuthContextCache<T> {
+    private cache = new TTLFixedSizeMap<string, T>(10_000, envs.AUTH_PERSIST_CONTEXT_CACHE_TTL_MS);
+
+    constructor(
+        private readonly metricCache: string,
+        private readonly enabled: () => boolean
+    ) {}
+
+    get(key: string): T | undefined {
+        if (!this.enabled()) {
             return undefined;
         }
-        const cached = this.cache.get(hash);
-        metrics.increment(metrics.Types.AUTH_CONTEXT_CACHE, 1, { cache: 'persist_internal_secret', result: cached ? 'hit' : 'miss' });
+        const cached = this.cache.get(key);
+        metrics.increment(metrics.Types.AUTH_CONTEXT_CACHE, 1, { cache: this.metricCache, result: cached ? 'hit' : 'miss' });
         return cached;
     }
 
-    set(hash: string, context: PersistAuthContext): void {
-        if (!envs.AUTH_PERSIST_CONTEXT_CACHE_ENABLED) {
+    set(key: string, context: T): void {
+        if (!this.enabled()) {
             return;
         }
         // The cached instance is shared across requests; callers must not mutate it.
-        this.cache.set(hash, context);
+        this.cache.set(key, context);
     }
 }
 
-const persistAuthContextCache = new PersistAuthContextCache();
+const persistSecretAuthCache = new AuthContextCache<PersistAuthContext>('persist_internal_secret', () => envs.AUTH_PERSIST_CONTEXT_CACHE_ENABLED);
+const persistEnvironmentAuthCache = new AuthContextCache<PersistAuthContext>('persist_environment', () => envs.AUTH_PERSIST_CONTEXT_CACHE_ENABLED);
+const taskTokenAuthCache = new AuthContextCache<TaskTokenAccountContext>('task_token', () => envs.AUTH_TASK_TOKEN_CONTEXT_CACHE_ENABLED);
+
+interface PersistAuthContextRow {
+    environment_id: number;
+    environment_name: string;
+    account_id: number;
+    plan_id: number | null;
+    plan_name: DBPlan['name'] | null;
+    records_store: DBPlan['records_store'] | null;
+}
+
+/** Stored columns of `_nango_environments`, excluding the secret columns a task token must never load. */
+const ENVIRONMENT_COLUMNS = [
+    'id',
+    'uuid',
+    'name',
+    'account_id',
+    'public_key',
+    'callback_url',
+    'webhook_url',
+    'webhook_url_secondary',
+    'hmac_enabled',
+    'always_send_webhook',
+    'send_auth_webhook',
+    'pending_public_key',
+    'slack_notifications',
+    'is_production',
+    'created_at',
+    'updated_at',
+    'deleted',
+    'deleted_at'
+] as const satisfies readonly (keyof EnvironmentWithoutSecrets)[];
+
+type TaskTokenEnvironmentColumns = Pick<EnvironmentWithoutSecrets, (typeof ENVIRONMENT_COLUMNS)[number]>;
+
+function planFromRow(plan: DBPlan): DBPlan {
+    return {
+        ...plan,
+        created_at: new Date(plan.created_at),
+        updated_at: new Date(plan.updated_at),
+        orb_subscribed_at: plan.orb_subscribed_at ? new Date(plan.orb_subscribed_at) : plan.orb_subscribed_at,
+        orb_future_plan_at: plan.orb_future_plan_at ? new Date(plan.orb_future_plan_at) : plan.orb_future_plan_at,
+        growth_features_starts_at: plan.growth_features_starts_at ? new Date(plan.growth_features_starts_at) : plan.growth_features_starts_at,
+        growth_features_ends_at: plan.growth_features_ends_at ? new Date(plan.growth_features_ends_at) : plan.growth_features_ends_at
+    };
+}
+
+function persistAuthContextFromRow(row: PersistAuthContextRow): PersistAuthContext {
+    return {
+        account: { id: row.account_id },
+        environment: { id: row.environment_id, name: row.environment_name },
+        plan:
+            row.plan_id !== null && row.plan_name !== null && row.records_store !== null
+                ? { id: row.plan_id, name: row.plan_name, records_store: row.records_store }
+                : null
+    };
+}
 
 interface AccountContext {
     account: DBTeam;
@@ -162,14 +232,17 @@ class AccountService {
             return null;
         }
 
-        // Find eligible accounts with an active user from the same domain and an active administrator,
-        // excluding the user's current team. Prefer paid accounts, then accounts with more active members,
+        // Find eligible accounts with an active user from the same domain and an active administrator
+        // whose own email is on that domain, excluding the user's current team. Rank by how many active
+        // users share the domain first, since a single user from the domain is a weak signal on its own
+        // (contractors, ex-employees). Then prefer paid accounts, then accounts with more active members,
         // and finally the lowest account ID for a stable tie-breaker.
         const account = await db.knex
             .with('candidate_account', (qb) => {
                 qb.from<DBTeam>('_nango_accounts as account')
                     .innerJoin<DBUser>('_nango_users as same_domain_user', 'same_domain_user.account_id', 'account.id')
-                    .distinct('account.id', 'account.name')
+                    .select('account.id', 'account.name')
+                    .count('* as domain_members')
                     .where('account.id', '!=', currentAccountId)
                     .where('same_domain_user.suspended', false)
                     .whereRaw("LOWER(SPLIT_PART(same_domain_user.email, '@', 2)) = ?", [emailDomain])
@@ -178,12 +251,15 @@ class AccountService {
                             .from<DBUser>('_nango_users as administrator')
                             .whereRaw('administrator.account_id = account.id')
                             .where('administrator.suspended', false)
-                            .where('administrator.role', 'administrator');
-                    });
+                            .where('administrator.role', 'administrator')
+                            .whereRaw("LOWER(SPLIT_PART(administrator.email, '@', 2)) = ?", [emailDomain]);
+                    })
+                    .groupBy('account.id', 'account.name');
             })
             .from('candidate_account')
             .leftJoin<DBPlan>('plans', 'plans.account_id', 'candidate_account.id')
             .select<Pick<DBTeam, 'id' | 'name'>>('candidate_account.id', 'candidate_account.name')
+            .orderBy('candidate_account.domain_members', 'desc')
             .orderByRaw("CASE WHEN plans.name IS NOT NULL AND plans.name NOT IN ('free', 'free-uncapped') THEN 1 ELSE 0 END DESC")
             .orderByRaw(`(SELECT COUNT(*) FROM _nango_users AS member WHERE member.account_id = candidate_account.id AND member.suspended = false) DESC`)
             .orderBy('candidate_account.id', 'asc')
@@ -252,22 +328,26 @@ class AccountService {
         return account[0].uuid;
     }
 
-    async getOrCreateAccount(name: string): Promise<DBTeam | null> {
-        const account = await db.knex.select('*').from<DBTeam>(`_nango_accounts`).where({ name });
-
-        if (account == null || account.length == 0 || !account[0]) {
-            return await this.createAccount({ name });
-        }
-
-        return account[0];
-    }
-
     /**
      * Create Account
      * @desc create a new account and assign to the default environments
      */
-    async createAccount({ name, email, foundUs = '' }: { name: string; email?: string | undefined; foundUs?: string | undefined }): Promise<DBTeam | null> {
-        return db.knex.transaction(async (trx) => {
+    async createAccount({
+        name,
+        email,
+        foundUs = '',
+        isSignup = true,
+        acquisition,
+        advertising
+    }: {
+        name: string;
+        email?: string | undefined;
+        foundUs?: string | undefined;
+        isSignup?: boolean;
+        acquisition?: SignupAcquisition | undefined;
+        advertising?: SignupAdvertising | undefined;
+    }): Promise<DBTeam | null> {
+        const account = await db.knex.transaction(async (trx) => {
             const emailTeamName = emailToTeamName({ email });
             const teamName = `${emailTeamName || name}'s Team`;
             const result = await trx.from<DBTeam>(`_nango_accounts`).insert({ name: teamName, found_us: foundUs }).returning('*');
@@ -279,17 +359,37 @@ class AccountService {
 
             if (flagHasPlan) {
                 const freePlan = plansList.find((plan) => plan.code === 'free');
-                const res = await createPlan(trx, { account_id: result[0].id, name: 'free', ...freePlan?.flags });
-                if (res.isErr()) {
-                    report(res.error);
-                    // Rollback transaction
-                    throw res.error;
+                const createdPlan = await createPlan(trx, { account_id: result[0].id, name: 'free', ...freePlan?.flags });
+                if (createdPlan.isErr()) {
+                    // Report and rollback transaction
+                    report(createdPlan.error);
+                    throw createdPlan.error;
                 }
             }
-            await environmentService.createDefaultEnvironments(trx, { accountId: result[0].id });
+
+            const createdEnvs = await environmentService.createDefaultEnvironments(trx, { accountId: result[0].id });
+            if (createdEnvs.isErr()) {
+                // Rollback transaction; the service already reports on errors
+                throw createdEnvs.error;
+            }
+
             metrics.increment(metrics.Types.ACCOUNT_CREATED, 1, { accountId: result[0].id });
             return result[0];
         });
+
+        // After the transaction, so a rolled-back account is never counted.
+        if (account && isSignup) {
+            productTracking.track({
+                name: 'auth:account_create',
+                team: account,
+                ...(acquisition || advertising ? { eventProperties: { ...acquisition, ...advertising } } : {})
+            });
+            if (acquisition) {
+                productTracking.identifyAccountGroup(account.id, acquisition);
+            }
+        }
+
+        return account;
     }
 
     /**
@@ -527,18 +627,7 @@ class AccountService {
                 updated_at: new Date(res.environment.updated_at),
                 deleted_at: res.environment.deleted_at ? new Date(res.environment.deleted_at) : res.environment.deleted_at
             },
-            plan: res.plan
-                ? {
-                      ...res.plan,
-                      created_at: new Date(res.plan.created_at),
-                      updated_at: new Date(res.plan.updated_at),
-                      trial_start_at: res.plan.trial_start_at ? new Date(res.plan.trial_start_at) : res.plan.trial_start_at,
-                      trial_end_at: res.plan.trial_end_at ? new Date(res.plan.trial_end_at) : res.plan.trial_end_at,
-                      trial_end_notified_at: res.plan.trial_end_notified_at ? new Date(res.plan.trial_end_notified_at) : res.plan.trial_end_notified_at,
-                      orb_subscribed_at: res.plan.orb_subscribed_at ? new Date(res.plan.orb_subscribed_at) : res.plan.orb_subscribed_at,
-                      orb_future_plan_at: res.plan.orb_future_plan_at ? new Date(res.plan.orb_future_plan_at) : res.plan.orb_future_plan_at
-                  }
-                : null,
+            plan: res.plan ? planFromRow(res.plan) : null,
             secret: defaultSecret
         };
     }
@@ -561,6 +650,7 @@ class AccountService {
                     pending_secret: DBAPISecret | null;
                     auth_scopes: string[] | null;
                     auth_api_key_id: number;
+                    auth_api_key_uuid: string;
                     sandbox_signing_secret: string | null;
                     sandbox_signing_secret_iv: string | null;
                     sandbox_signing_secret_tag: string | null;
@@ -570,6 +660,7 @@ class AccountService {
                     WITH matched_customer_key AS (
                         SELECT
                             ck.id,
+                            ck.uuid,
                             ckr.entity_id AS environment_id,
                             ck.scopes,
                             ck.sandbox_signing_secret,
@@ -580,6 +671,7 @@ class AccountService {
                         WHERE ck.id = ?
                           AND ck.key_type = 'api'
                           AND ck.deleted_at IS NULL
+                          AND (ck.expires_at IS NULL OR ck.expires_at > NOW())
                           AND ckr.entity_type = 'environment'
                         LIMIT 1
                     )
@@ -591,6 +683,7 @@ class AccountService {
                         row_to_json(pending_secret.*) AS pending_secret,
                         matched_customer_key.scopes AS auth_scopes,
                         matched_customer_key.id AS auth_api_key_id,
+                        matched_customer_key.uuid AS auth_api_key_uuid,
                         matched_customer_key.sandbox_signing_secret,
                         matched_customer_key.sandbox_signing_secret_iv,
                         matched_customer_key.sandbox_signing_secret_tag
@@ -638,19 +731,22 @@ class AccountService {
 
             const defaultSecret = getEncryptionManager().decryptAPISecret(row.default_secret);
             const pendingKey = row.pending_secret ? getEncryptionManager().decryptAPISecret(row.pending_secret) : null;
+            const scopes = buildSandboxApiKeyScopes({ purpose: verified.purpose, parentScopes: row.auth_scopes });
             const auth =
                 verified.purpose === 'dryrun'
                     ? {
                           source: 'sandbox_token' as const,
-                          scopes: buildSandboxApiKeyScopes(row.auth_scopes),
+                          scopes,
                           apiKeyId: row.auth_api_key_id,
+                          apiKeyUuid: row.auth_api_key_uuid,
                           purpose: verified.purpose,
                           dryrunId: verified.dryrun_id
                       }
                     : {
                           source: 'sandbox_token' as const,
-                          scopes: buildSandboxApiKeyScopes(row.auth_scopes),
+                          scopes,
                           apiKeyId: row.auth_api_key_id,
+                          apiKeyUuid: row.auth_api_key_uuid,
                           purpose: verified.purpose,
                           deploymentId: verified.deployment_id
                       };
@@ -669,18 +765,7 @@ class AccountService {
                     updated_at: new Date(row.environment.updated_at),
                     deleted_at: row.environment.deleted_at ? new Date(row.environment.deleted_at) : row.environment.deleted_at
                 },
-                plan: row.plan
-                    ? {
-                          ...row.plan,
-                          created_at: new Date(row.plan.created_at),
-                          updated_at: new Date(row.plan.updated_at),
-                          trial_start_at: row.plan.trial_start_at ? new Date(row.plan.trial_start_at) : row.plan.trial_start_at,
-                          trial_end_at: row.plan.trial_end_at ? new Date(row.plan.trial_end_at) : row.plan.trial_end_at,
-                          trial_end_notified_at: row.plan.trial_end_notified_at ? new Date(row.plan.trial_end_notified_at) : row.plan.trial_end_notified_at,
-                          orb_subscribed_at: row.plan.orb_subscribed_at ? new Date(row.plan.orb_subscribed_at) : row.plan.orb_subscribed_at,
-                          orb_future_plan_at: row.plan.orb_future_plan_at ? new Date(row.plan.orb_future_plan_at) : row.plan.orb_future_plan_at
-                      }
-                    : null,
+                plan: row.plan ? planFromRow(row.plan) : null,
                 secret: defaultSecret,
                 auth
             });
@@ -722,16 +807,18 @@ class AccountService {
                 environment_ids: number[];
                 auth_scopes: string[] | null;
                 auth_api_key_id: number;
+                auth_api_key_uuid: string;
                 auth_display_name: string;
             }[];
         }>(
             `
                 WITH matched_customer_key AS (
-                    SELECT ck.id, ck.account_id, ck.scopes, ck.display_name
+                    SELECT ck.id, ck.uuid, ck.account_id, ck.scopes, ck.display_name
                     FROM customer_keys ck
                     WHERE ck.hashed = ?
                       AND ck.key_type = 'api'
                       AND ck.deleted_at IS NULL
+                      AND (ck.expires_at IS NULL OR ck.expires_at > NOW())
                     LIMIT 1
                 ),
                 -- This data-modifying CTE executes for its update side effect even though
@@ -769,6 +856,7 @@ class AccountService {
                     matched_with_environments.environment_ids,
                     matched_with_environments.scopes AS auth_scopes,
                     matched_with_environments.id AS auth_api_key_id,
+                    matched_with_environments.uuid AS auth_api_key_uuid,
                     matched_with_environments.display_name AS auth_display_name
                 FROM matched_with_environments
                 JOIN _nango_accounts ON _nango_accounts.id = matched_with_environments.account_id
@@ -822,6 +910,7 @@ class AccountService {
             source: 'customer_key',
             scopes: row.auth_scopes ?? [],
             apiKeyId: row.auth_api_key_id,
+            apiKeyUuid: row.auth_api_key_uuid,
             apiKeyDisplayName: row.auth_display_name
         };
 
@@ -831,18 +920,7 @@ class AccountService {
                 created_at: new Date(row.account.created_at),
                 updated_at: new Date(row.account.updated_at)
             },
-            plan: row.plan
-                ? {
-                      ...row.plan,
-                      created_at: new Date(row.plan.created_at),
-                      updated_at: new Date(row.plan.updated_at),
-                      trial_start_at: row.plan.trial_start_at ? new Date(row.plan.trial_start_at) : row.plan.trial_start_at,
-                      trial_end_at: row.plan.trial_end_at ? new Date(row.plan.trial_end_at) : row.plan.trial_end_at,
-                      trial_end_notified_at: row.plan.trial_end_notified_at ? new Date(row.plan.trial_end_notified_at) : row.plan.trial_end_notified_at,
-                      orb_subscribed_at: row.plan.orb_subscribed_at ? new Date(row.plan.orb_subscribed_at) : row.plan.orb_subscribed_at,
-                      orb_future_plan_at: row.plan.orb_future_plan_at ? new Date(row.plan.orb_future_plan_at) : row.plan.orb_future_plan_at
-                  }
-                : null,
+            plan: row.plan ? planFromRow(row.plan) : null,
             ...environmentContext,
             principal: {
                 type: 'api_key',
@@ -895,34 +973,15 @@ class AccountService {
 
         const hash = await this.hashSecretWithCache(secretKey);
 
-        const cached = persistAuthContextCache.get(hash);
+        const cached = persistSecretAuthCache.get(hash);
         if (cached) {
             return cached;
         }
 
-        const row = await db.readOnly
-            .select<{
-                environment_id: number;
-                environment_name: string;
-                account_id: number;
-                plan_id: number | null;
-                plan_name: DBPlan['name'] | null;
-                records_store: DBPlan['records_store'] | null;
-            }>(
-                '_nango_environments.id as environment_id',
-                '_nango_environments.name as environment_name',
-                '_nango_accounts.id as account_id',
-                'plans.id as plan_id',
-                'plans.name as plan_name',
-                'plans.records_store as records_store'
-            )
-            .from<DBAPISecret>('api_secrets')
-            .join('_nango_environments', '_nango_environments.id', 'api_secrets.environment_id')
-            .join('_nango_accounts', '_nango_accounts.id', '_nango_environments.account_id')
-            .leftJoin('plans', 'plans.account_id', '_nango_accounts.id')
+        const row = await this.persistAuthContextQuery()
+            .join<DBAPISecret>('api_secrets', '_nango_environments.id', 'api_secrets.environment_id')
             .where('api_secrets.hashed', hash)
             .where('api_secrets.is_default', true)
-            .where('_nango_environments.deleted', false)
             .first();
 
         if (!row) {
@@ -931,15 +990,113 @@ class AccountService {
 
         // Store only successful lookups to avoid polluting the cache
         hashLocalCache.set(secretKey, hash);
-        const context: PersistAuthContext = {
-            account: { id: row.account_id },
-            environment: { id: row.environment_id, name: row.environment_name },
-            plan:
-                row.plan_id !== null && row.plan_name !== null && row.records_store !== null
-                    ? { id: row.plan_id, name: row.plan_name, records_store: row.records_store }
-                    : null
+        const context = persistAuthContextFromRow(row);
+        persistSecretAuthCache.set(hash, context);
+        return context;
+    }
+
+    /**
+     * Resolves the same minimal context as getPersistAuthContext, from the task token's
+     * environmentId claim. No secret is read or decrypted. Ok(null) means the environment
+     * is missing or deleted.
+     */
+    async getPersistAuthContextByEnvironmentId(environmentId: number): Promise<Result<PersistAuthContext | null>> {
+        try {
+            return Ok(await this.resolvePersistAuthContextByEnvironmentId(environmentId));
+        } catch (err) {
+            return Err(err instanceof Error ? err : new Error('failed_to_resolve_persist_auth_context', { cause: err }));
+        }
+    }
+
+    private persistAuthContextQuery() {
+        return db.readOnly
+            .select<PersistAuthContextRow>(
+                '_nango_environments.id as environment_id',
+                '_nango_environments.name as environment_name',
+                '_nango_accounts.id as account_id',
+                'plans.id as plan_id',
+                'plans.name as plan_name',
+                'plans.records_store as records_store'
+            )
+            .from('_nango_environments')
+            .join('_nango_accounts', '_nango_accounts.id', '_nango_environments.account_id')
+            .leftJoin('plans', 'plans.account_id', '_nango_accounts.id')
+            .where('_nango_environments.deleted', false);
+    }
+
+    private async resolvePersistAuthContextByEnvironmentId(environmentId: number): Promise<PersistAuthContext | null> {
+        const cacheKey = String(environmentId);
+        const cached = persistEnvironmentAuthCache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+
+        const row = await this.persistAuthContextQuery().where('_nango_environments.id', environmentId).first();
+        if (!row) {
+            return null;
+        }
+
+        const context = persistAuthContextFromRow(row);
+        persistEnvironmentAuthCache.set(cacheKey, context);
+        return context;
+    }
+
+    /**
+     * Account context for a verified task capability token. The environment id comes from the token.
+     * The query never selects secret_key, pending_secret_key, hmac_key or otlp_settings, and the
+     * result is cached without them. Ok(null) means the environment is missing or deleted.
+     */
+    async getTaskTokenAccountContext(environmentId: number): Promise<Result<TaskTokenAccountContext | null>> {
+        try {
+            return Ok(await this.resolveTaskTokenAccountContext(environmentId));
+        } catch (err) {
+            return Err(err instanceof Error ? err : new Error('failed_to_resolve_task_token_account_context', { cause: err }));
+        }
+    }
+
+    private async resolveTaskTokenAccountContext(environmentId: number): Promise<TaskTokenAccountContext | null> {
+        const cacheKey = String(environmentId);
+        const cached = taskTokenAuthCache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+
+        const row = await db.readOnly
+            .select<TaskTokenEnvironmentColumns & { account: DBTeam; plan: DBPlan | null }>(
+                ...ENVIRONMENT_COLUMNS.map((column) => `_nango_environments.${column}`),
+                db.knex.raw('row_to_json(_nango_accounts.*) as account'),
+                db.knex.raw('row_to_json(plans.*) as plan')
+            )
+            .from('_nango_environments')
+            .join('_nango_accounts', '_nango_accounts.id', '_nango_environments.account_id')
+            .leftJoin('plans', 'plans.account_id', '_nango_accounts.id')
+            .where('_nango_environments.id', environmentId)
+            .where('_nango_environments.deleted', false)
+            .first();
+        if (!row) {
+            return null;
+        }
+
+        const { account, plan, pending_public_key: pendingPublicKey, ...columns } = row;
+        const context: TaskTokenAccountContext = {
+            account: {
+                ...account,
+                created_at: new Date(account.created_at),
+                updated_at: new Date(account.updated_at)
+            },
+            environment: {
+                ...columns,
+                // Not columns. The dashboard environment endpoint fills these in; a raw row does not have them.
+                websockets_path: null,
+                webhook_receive_url: null,
+                created_at: new Date(columns.created_at),
+                updated_at: new Date(columns.updated_at),
+                deleted_at: columns.deleted_at ? new Date(columns.deleted_at) : null,
+                ...(pendingPublicKey != null ? { pending_public_key: pendingPublicKey } : {})
+            },
+            plan: plan ? planFromRow(plan) : null
         };
-        persistAuthContextCache.set(hash, context);
+        taskTokenAuthCache.set(cacheKey, context);
         return context;
     }
 
@@ -1004,18 +1161,7 @@ class AccountService {
                 updated_at: new Date(row.environment.updated_at),
                 deleted_at: row.environment.deleted_at ? new Date(row.environment.deleted_at) : row.environment.deleted_at
             },
-            plan: row.plan
-                ? {
-                      ...row.plan,
-                      created_at: new Date(row.plan.created_at),
-                      updated_at: new Date(row.plan.updated_at),
-                      trial_start_at: row.plan.trial_start_at ? new Date(row.plan.trial_start_at) : row.plan.trial_start_at,
-                      trial_end_at: row.plan.trial_end_at ? new Date(row.plan.trial_end_at) : row.plan.trial_end_at,
-                      trial_end_notified_at: row.plan.trial_end_notified_at ? new Date(row.plan.trial_end_notified_at) : row.plan.trial_end_notified_at,
-                      orb_subscribed_at: row.plan.orb_subscribed_at ? new Date(row.plan.orb_subscribed_at) : row.plan.orb_subscribed_at,
-                      orb_future_plan_at: row.plan.orb_future_plan_at ? new Date(row.plan.orb_future_plan_at) : row.plan.orb_future_plan_at
-                  }
-                : null,
+            plan: row.plan ? planFromRow(row.plan) : null,
             secret: defaultSecret,
             auth: {
                 source: 'api_secret' as const,

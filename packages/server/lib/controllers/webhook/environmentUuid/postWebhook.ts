@@ -4,12 +4,14 @@ import * as z from 'zod';
 import db from '@nangohq/database';
 import { logContextGetter } from '@nangohq/logs';
 import { accountService, configService, getPlan, getProvider } from '@nangohq/shared';
-import { flagHasPlan, metrics, zodErrorToHTTP } from '@nangohq/utils';
+import { flagHasPlan, getHeaders, metrics, redactHeaders, zodErrorToHTTP } from '@nangohq/utils';
 
 import { providerConfigKeySchema } from '../../../helpers/validation.js';
 import { asyncWrapper } from '../../../utils/asyncWrapper.js';
+import { NANGO_WEBHOOK_SECRET_HEADER } from '../../../webhook/nango-webhook-secret.js';
 import { routeWebhook } from '../../../webhook/webhook.manager.js';
 
+import type { WebhookRequest } from '../../../webhook/types.js';
 import type { DBPlan, PostPublicWebhook } from '@nangohq/types';
 
 const paramValidation = z
@@ -28,7 +30,6 @@ export const postWebhook = asyncWrapper<PostPublicWebhook>(async (req, res) => {
 
     await tracer.trace('server.sync.receiveWebhook', async (span) => {
         const { environmentUuid, providerConfigKey }: PostPublicWebhook['Params'] = req.params;
-        const headers = req.headers;
 
         try {
             const resEnv = await accountService.getAccountContext({ environmentUuid });
@@ -65,12 +66,23 @@ export const postWebhook = asyncWrapper<PostPublicWebhook>(async (req, res) => {
                 return;
             }
 
+            const provider = getProvider(integration.provider);
+
+            const allowedMethods = provider?.webhook_get_verification ? ['GET', 'POST'] : ['POST'];
+            if (!allowedMethods.includes(req.method)) {
+                res.status(405)
+                    .set('Allow', allowedMethods.join(', '))
+                    .send({ error: { code: 'method_not_allowed' } });
+                return;
+            }
+            const method = req.method === 'GET' ? 'GET' : 'POST';
+
             metrics.increment(metrics.Types.WEBHOOK_INCOMING_RECEIVED, 1, {
                 accountId: account.id,
-                provider: integration.provider
+                provider: integration.provider,
+                providerConfigKey: integration.unique_key,
+                environmentId: environment.id
             });
-
-            const provider = getProvider(integration.provider);
 
             // Query params are blocked by default — providers may include unverifiable params
             // that can't be covered by webhook signatures. Only params explicitly listed in
@@ -82,23 +94,34 @@ export const postWebhook = asyncWrapper<PostPublicWebhook>(async (req, res) => {
                 return acc;
             }, {});
 
-            const query = Object.keys(queryFiltered).length > 0 ? queryFiltered : undefined;
+            const rawHeaders = getHeaders(req.headers);
+            const request: WebhookRequest = {
+                method,
+                path: req.path,
+                headers: redactHeaders({ headers: rawHeaders, headersToFilter: [NANGO_WEBHOOK_SECRET_HEADER] }),
+                query: queryFiltered,
+                body: req.body,
+                // The raw headers and body are included for signature verification.
+                rawHeaders,
+                rawBody: req.rawBody ?? ''
+            };
 
             const response = await routeWebhook({
                 environment,
                 account,
                 plan,
                 integration,
-                headers,
-                body: req.body,
-                rawBody: req.rawBody!,
-                ...(query !== undefined ? { query } : {}),
+                request,
                 logContextGetter
             });
 
             if (!response) {
                 res.status(200).send();
                 return;
+            }
+
+            if (typeof response.content === 'string') {
+                res.type('text/plain');
             }
 
             res.status(response.statusCode).send(response.content);

@@ -9,8 +9,8 @@ import svgr from 'vite-plugin-svgr';
 
 import type { Plugin } from 'vite';
 
-const DEV_PORT = 3000;
-const LOCAL_API_PORT = 3003;
+const DEV_PORT = Number(process.env['NANGO_WEBAPP_PORT'] || 3000);
+const LOCAL_API_PORT = Number(process.env['SERVER_PORT'] || 3003);
 
 const REMOTE_API_URLS: Record<string, string> = {
     dev: 'https://api-development.nango.dev',
@@ -18,10 +18,11 @@ const REMOTE_API_URLS: Record<string, string> = {
     prod: 'https://api.nango.dev'
 };
 
-// REMOTE_API mode only: fetch /env.js from the remote API and rewrite apiUrl to the local
-// Vite origin, so API calls route through Vite's proxy instead of cross-origin to a backend
-// whose CORS we don't control. Port is read at request time (after bind) to track Vite's
-// automatic port increment.
+// REMOTE_API mode only: fetch /env.js from the remote API and rewrite apiUrl and dashboardApiUrl
+// to the local Vite origin, so API calls route through Vite's proxy instead of cross-origin to a
+// backend whose CORS we don't control. Both keys matter: the dashboard's own fetches resolve
+// against dashboardApiUrl, everything else against apiUrl. Port is read at request time (after
+// bind) to track Vite's automatic port increment.
 function apiEnvProxyPlugin(apiUrl: string): Plugin {
     return {
         name: 'api-env-proxy',
@@ -34,7 +35,7 @@ function apiEnvProxyPlugin(apiUrl: string): Plugin {
                 try {
                     const body = await fetch(`${apiUrl}/env.js`).then((r) => r.text());
                     res.setHeader('Content-Type', 'text/javascript');
-                    res.end(body.replace(/"apiUrl": "[^"]*"/, `"apiUrl": "${origin}"`));
+                    res.end(body.replace(/"(apiUrl|dashboardApiUrl)": "[^"]*"/g, `"$1": "${origin}"`));
                 } catch {
                     // The backend may not be listening yet (e.g. it boots slower than Vite).
                     // Respond with a retryable error instead of letting the rejection crash Vite.
@@ -67,7 +68,7 @@ function apiProxyConfig() {
         };
     }
 
-    // REMOTE_API mode: proxy all API traffic to the remote backend and rewrite apiUrl.
+    // REMOTE_API mode: proxy all API traffic to the remote backend and rewrite the API URLs.
     const proxyOpts = { target: remoteUrl, changeOrigin: true };
     return {
         envProxyPlugin: apiEnvProxyPlugin(remoteUrl),

@@ -1,6 +1,8 @@
 import { Navigate, useLocation, useParams } from 'react-router-dom';
 
 import { PrivateRoute } from '@/components/patterns/PrivateRoute';
+import { RouteErrorPage } from '@/components/patterns/RouteErrorPage';
+import { SignedOutRoute } from '@/components/patterns/SignedOutRoute';
 import { EmailVerified } from '@/pages/Account/EmailVerified';
 import ForgotPassword from '@/pages/Account/ForgotPassword';
 import { InviteSignup } from '@/pages/Account/InviteSignup';
@@ -11,7 +13,12 @@ import { Signin } from '@/pages/Account/Signin';
 import { Signup } from '@/pages/Account/Signup';
 import { VerifyEmail } from '@/pages/Account/VerifyEmail';
 import { VerifyEmailByExpiredToken } from '@/pages/Account/VerifyEmailByExpiredToken';
+import { AgentPlayground } from '@/pages/AgentPlayground/Show';
+import { AccountApiKeysShow } from '@/pages/ApiKeys/Show';
 import { AuditShow } from '@/pages/Audit/Show';
+import { ProviderBreadcrumb } from '@/pages/Catalog/components/ProviderBreadcrumb';
+import { CatalogProviderShow } from '@/pages/Catalog/ProviderShow';
+import { CatalogShow } from '@/pages/Catalog/Show';
 import { AuthTab as ConnectionAuthTab } from '@/pages/Connection/components/AuthTab';
 import { RecordsTab as ConnectionRecordsTab } from '@/pages/Connection/components/RecordsTab';
 import { SettingsTab as ConnectionSettingsTab } from '@/pages/Connection/components/SettingsTab';
@@ -22,17 +29,15 @@ import { ConnectionList } from '@/pages/Connection/List';
 import { ConnectionShow } from '@/pages/Connection/Show';
 import { ShowRecordModel as ConnectionShowRecordModel } from '@/pages/Connection/ShowRecordModel';
 import { EnvironmentSettings } from '@/pages/Environment/Settings/Show';
-import { ClassicGettingStarted } from '@/pages/GettingStarted/ClassicGettingStarted';
-import { GettingStarted } from '@/pages/GettingStarted/Show';
+import { AgentGettingStarted } from '@/pages/GettingStarted/AgentGettingStarted';
 import { Homepage } from '@/pages/Homepage/Show';
+import { InstallationShow } from '@/pages/Installation/Show';
 import { CreateIntegration } from '@/pages/Integrations/Create';
-import { CreateIntegrationList } from '@/pages/Integrations/CreateList';
-import { FunctionsOne } from '@/pages/Integrations/providerConfigKey/Functions/One';
 import { ShowIntegration } from '@/pages/Integrations/providerConfigKey/Show';
-import { Templates } from '@/pages/Integrations/providerConfigKey/Templates';
 import { IntegrationsList } from '@/pages/Integrations/Show';
 import { LogsShow } from '@/pages/Logs/Show';
 import { NotFound } from '@/pages/NotFound';
+import { OAuthConsent } from '@/pages/OAuth/Consent';
 import { AccountDiscovery } from '@/pages/Onboarding/AccountDiscovery';
 import { HearAboutUs } from '@/pages/Onboarding/HearAboutUs';
 import { Root } from '@/pages/Root';
@@ -45,6 +50,7 @@ import { globalEnv } from '@/utils/env';
 import { sentryCreateBrowserRouter } from '@/utils/sentry';
 
 import type { BreadcrumbHandle } from '@/hooks/useBreadcrumbs';
+import type { RouteObject } from 'react-router-dom';
 
 const GettingStartedRoute = () => {
     const showGettingStarted = useStore((state) => state.showGettingStarted);
@@ -53,12 +59,20 @@ const GettingStartedRoute = () => {
         return <Navigate to="/" replace />;
     }
 
-    return globalEnv.isCloud ? <GettingStarted /> : <ClassicGettingStarted />;
+    return <AgentGettingStarted />;
 };
 
 const RedirectPreservingLocation = ({ to }: { to: string }) => {
     const location = useLocation();
     return <Navigate to={{ pathname: to, search: location.search, hash: location.hash }} replace />;
+};
+
+const RedirectToEnvironmentSettings = () => {
+    const storeEnv = useStore((state) => state.env);
+    const location = useLocation();
+    const { env = storeEnv, section, subPath } = useParams();
+    const pathname = ['', env, 'environment-settings', section, subPath].filter((segment) => segment !== undefined).join('/');
+    return <Navigate to={{ pathname, search: location.search, hash: location.hash }} replace />;
 };
 
 const RedirectWithEnv = ({ path }: { path: string }) => {
@@ -79,6 +93,36 @@ const legacyConnectionTabByHash = {
     '#settings': 'settings'
 } as const;
 
+const RedirectLegacyFunctionPage = () => {
+    const { env, providerConfigKey, functionName } = useParams();
+    const location = useLocation();
+    const next = new URLSearchParams();
+    if (functionName) {
+        next.set('function', functionName);
+    }
+    const type = new URLSearchParams(location.search).get('type');
+    const typeFilter = type === 'action' ? 'tool' : type === 'sync' || type === 'on-event' ? type : undefined;
+    if (typeFilter) {
+        next.set('type', typeFilter);
+    }
+
+    const search = next.toString();
+    return <Navigate to={{ pathname: `/${env}/integrations/${providerConfigKey}/functions`, search: search ? `?${search}` : '' }} replace />;
+};
+
+const RedirectToAddIntegration = () => {
+    const { env, provider } = useParams();
+    const location = useLocation();
+
+    return (
+        <Navigate
+            to={{ pathname: `/${env}/catalog/${encodeURIComponent(provider ?? '')}/add`, search: location.search, hash: location.hash }}
+            state={location.state as unknown}
+            replace
+        />
+    );
+};
+
 const ConnectionIndexRedirect = () => {
     const location = useLocation();
     const targetTab = legacyConnectionTabByHash[location.hash.toLowerCase() as keyof typeof legacyConnectionTabByHash] ?? 'auth';
@@ -86,12 +130,12 @@ const ConnectionIndexRedirect = () => {
     return <Navigate to={{ pathname: targetTab, search: location.search }} replace />;
 };
 
-const publicAuthRoutes = (() => {
+const authRoutes = (() => {
     if (!globalEnv.features.auth && !globalEnv.features.managedAuth) {
         return [];
     }
 
-    const routes = [
+    const signedOutOnlyRoutes: RouteObject[] = [
         {
             path: '/signin',
             element: <Signin />
@@ -101,16 +145,23 @@ const publicAuthRoutes = (() => {
             element: <MFALogin />
         }
     ];
+    const alwaysOpenRoutes: RouteObject[] = [];
 
     if (globalEnv.features.managedAuth) {
-        routes.push({
+        signedOutOnlyRoutes.push({
             path: '/signin/verify',
             element: <ManagedEmailVerification />
         });
     }
 
     if (globalEnv.features.auth) {
-        routes.push(
+        signedOutOnlyRoutes.push({
+            path: '/signup',
+            element: <Signup />
+        });
+
+        // An invite or reset link can be for a different account than the one signed in.
+        alwaysOpenRoutes.push(
             {
                 path: '/signup/:token',
                 element: <InviteSignup />
@@ -134,18 +185,18 @@ const publicAuthRoutes = (() => {
             {
                 path: '/signup/verification/:token',
                 element: <EmailVerified />
-            },
-            {
-                path: '/signup',
-                element: <Signup />
             }
         );
     }
 
-    return routes;
+    return [{ element: <SignedOutRoute />, children: signedOutOnlyRoutes }, ...alwaysOpenRoutes];
 })();
 
-export const router = sentryCreateBrowserRouter([
+const routes: RouteObject[] = [
+    {
+        path: '/oauth/consent/:uid/review',
+        element: <OAuthConsent />
+    },
     {
         path: '/',
         element: <Root />
@@ -167,12 +218,17 @@ export const router = sentryCreateBrowserRouter([
                 element: <AccountDiscovery />
             },
             {
-                path: '/team-settings',
+                path: '/team',
                 element: <TeamSettingsPage />,
                 handle: { breadcrumb: 'Team settings' } as BreadcrumbHandle
             },
             {
-                path: '/user-settings',
+                path: '/api-keys',
+                element: <AccountApiKeysShow />,
+                handle: { breadcrumb: 'Account API keys' } as BreadcrumbHandle
+            },
+            {
+                path: '/profile',
                 handle: { breadcrumb: 'Profile settings' } as BreadcrumbHandle,
                 children: [
                     {
@@ -189,12 +245,17 @@ export const router = sentryCreateBrowserRouter([
             {
                 path: '/team/billing',
                 element: <TeamBilling />,
-                handle: { breadcrumb: 'Team billing' } as BreadcrumbHandle
+                handle: { breadcrumb: 'Billing & usage' } as BreadcrumbHandle
             },
             {
                 path: '/team/audit',
                 element: <AuditShow />,
                 handle: { breadcrumb: 'Audit trail' } as BreadcrumbHandle
+            },
+            {
+                path: '/team/installation',
+                element: <InstallationShow />,
+                handle: { breadcrumb: 'Installation info' } as BreadcrumbHandle
             },
             {
                 path: '/:env',
@@ -207,6 +268,33 @@ export const router = sentryCreateBrowserRouter([
                         }
                     },
                     {
+                        path: 'catalog',
+                        handle: { breadcrumb: 'Catalog' } as BreadcrumbHandle,
+                        children: [
+                            {
+                                index: true,
+                                element: <CatalogShow />
+                            },
+                            {
+                                path: ':provider',
+                                handle: {
+                                    breadcrumb: (params) => (params.provider ? <ProviderBreadcrumb provider={params.provider} /> : 'Provider')
+                                } as BreadcrumbHandle,
+                                children: [
+                                    {
+                                        index: true,
+                                        element: <CatalogProviderShow />
+                                    },
+                                    {
+                                        path: 'add',
+                                        element: <CreateIntegration />,
+                                        handle: { breadcrumb: 'Add integration' } as BreadcrumbHandle
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    {
                         path: 'integrations',
                         handle: { breadcrumb: 'Integrations' } as BreadcrumbHandle,
                         children: [
@@ -216,16 +304,14 @@ export const router = sentryCreateBrowserRouter([
                             },
                             {
                                 path: 'create',
-                                handle: { breadcrumb: 'Create Integration' } as BreadcrumbHandle,
                                 children: [
                                     {
                                         index: true,
-                                        element: <CreateIntegrationList />
+                                        element: <Navigate to="../../catalog" replace />
                                     },
                                     {
-                                        path: ':providerConfigKey',
-                                        element: <CreateIntegration />,
-                                        handle: { breadcrumb: (params) => params.providerConfigKey || 'Integration' } as BreadcrumbHandle
+                                        path: ':provider',
+                                        element: <RedirectToAddIntegration />
                                     }
                                 ]
                             },
@@ -241,15 +327,11 @@ export const router = sentryCreateBrowserRouter([
                                     },
                                     {
                                         path: 'functions/:functionName',
-                                        element: <FunctionsOne />,
-                                        handle: {
-                                            breadcrumb: (params) => params.functionName || 'Function'
-                                        } as BreadcrumbHandle
+                                        element: <RedirectLegacyFunctionPage />
                                     },
                                     {
                                         path: 'templates',
-                                        element: <Templates />,
-                                        handle: { breadcrumb: 'Templates' } as BreadcrumbHandle
+                                        element: <Navigate to=".." replace />
                                     },
                                     {
                                         path: '*',
@@ -274,7 +356,7 @@ export const router = sentryCreateBrowserRouter([
                             {
                                 path: 'create',
                                 element: <ConnectionCreate />,
-                                handle: { breadcrumb: 'Create Connection' } as BreadcrumbHandle
+                                handle: { breadcrumb: 'Add test connection' } as BreadcrumbHandle
                             },
                             {
                                 path: 'create-legacy',
@@ -292,17 +374,16 @@ export const router = sentryCreateBrowserRouter([
                                     },
                                     {
                                         path: 'auth',
-                                        element: <ConnectionAuthTab />,
-                                        handle: { breadcrumb: 'Auth' } as BreadcrumbHandle
+                                        element: <ConnectionAuthTab />
                                     },
                                     {
                                         path: 'syncs',
-                                        element: <ConnectionSyncsTab />,
-                                        handle: { breadcrumb: 'Syncs' } as BreadcrumbHandle
+                                        element: <ConnectionSyncsTab />
                                     },
                                     {
                                         path: 'records',
-                                        handle: { breadcrumb: 'Records' } as BreadcrumbHandle,
+                                        // Only a crumb when a model is open, so it links back to the records list
+                                        handle: { breadcrumb: (params) => (params.model ? 'Records' : undefined) } as BreadcrumbHandle,
                                         children: [
                                             {
                                                 index: true,
@@ -325,8 +406,7 @@ export const router = sentryCreateBrowserRouter([
                                     },
                                     {
                                         path: 'settings',
-                                        element: <ConnectionSettingsTab />,
-                                        handle: { breadcrumb: 'Settings' } as BreadcrumbHandle
+                                        element: <ConnectionSettingsTab />
                                     }
                                 ]
                             }
@@ -342,26 +422,42 @@ export const router = sentryCreateBrowserRouter([
                         element: <RedirectWithEnv path="logs" />
                     },
                     {
+                        path: 'playground',
+                        children: [
+                            { index: true, element: <Navigate to="agent" replace /> },
+                            {
+                                path: 'agent',
+                                element: <AgentPlayground />,
+                                handle: { breadcrumb: 'Agent Playground' } as BreadcrumbHandle
+                            }
+                        ]
+                    },
+                    {
+                        // Explicit params, not a `/*` splat: Sentry's route naming recurses forever on splat routes.
                         path: 'environment-settings',
-                        element: <EnvironmentSettings />,
-                        handle: { breadcrumb: 'Environment settings' } as BreadcrumbHandle
+                        handle: { breadcrumb: 'Environment settings' } as BreadcrumbHandle,
+                        children: [
+                            { index: true, element: <EnvironmentSettings /> },
+                            { path: ':section', element: <EnvironmentSettings /> },
+                            { path: ':section/:subPath', element: <EnvironmentSettings /> }
+                        ]
                     },
                     {
                         path: 'project-settings',
-                        element: <Navigate to="/environment-settings" />
+                        element: <RedirectToEnvironmentSettings />
                     },
                     // Backward compat redirects for old env-prefixed URLs
                     {
                         path: 'account-settings',
-                        element: <RedirectPreservingLocation to="/team-settings" />
+                        element: <RedirectPreservingLocation to="/team" />
                     },
                     {
                         path: 'team-settings',
-                        element: <RedirectPreservingLocation to="/team-settings" />
+                        element: <RedirectPreservingLocation to="/team" />
                     },
                     {
                         path: 'user-settings',
-                        element: <RedirectPreservingLocation to="/user-settings" />
+                        element: <RedirectPreservingLocation to="/profile" />
                     },
                     {
                         path: 'team/billing',
@@ -372,16 +468,46 @@ export const router = sentryCreateBrowserRouter([
         ]
     },
     {
+        path: '/environment-settings',
+        children: [
+            { index: true, element: <RedirectToEnvironmentSettings /> },
+            { path: ':section', element: <RedirectToEnvironmentSettings /> },
+            { path: ':section/:subPath', element: <RedirectToEnvironmentSettings /> }
+        ]
+    },
+    {
         path: '/account-settings',
-        element: <RedirectPreservingLocation to="/team-settings" />
+        element: <RedirectPreservingLocation to="/team" />
+    },
+    {
+        path: '/account',
+        element: <RedirectPreservingLocation to="/team" />
+    },
+    {
+        path: '/team-settings',
+        element: <RedirectPreservingLocation to="/team" />
+    },
+    {
+        path: '/user-settings',
+        element: <RedirectPreservingLocation to="/profile" />
+    },
+    {
+        path: '/user-settings/enable-2fa',
+        element: <RedirectPreservingLocation to="/profile/enable-2fa" />
+    },
+    {
+        path: '/billing',
+        element: <RedirectPreservingLocation to="/team/billing" />
     },
     {
         path: '/hn-demo',
         element: <Navigate to={'/signup'} />
     },
-    ...publicAuthRoutes,
+    ...authRoutes,
     {
         path: '*',
         element: <NotFound />
     }
-]);
+];
+
+export const router = sentryCreateBrowserRouter([{ errorElement: <RouteErrorPage />, children: routes }]);

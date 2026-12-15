@@ -16,7 +16,10 @@ import {
 } from '../../utils/utils.js';
 import { getProvider } from '../providers.js';
 import { signAwsSigV4Request } from './aws-sigv4.js';
+import { buildUnverifiedHttpsAgent } from './outbound-policy.js';
+import { interpolateProxyTemplate } from './telemetry.js';
 
+import type { ProxyTracking } from './telemetry.js';
 import type { OutboundUrlPolicy } from '@nangohq/egress';
 import type {
     ApplicationConstructedProxyConfiguration,
@@ -27,24 +30,11 @@ import type {
     OAuth2ClientCredentials,
     ProviderOAuth1,
     ProxyBodyValue,
+    ProxyErrorCode,
     UserProvidedProxyConfiguration
 } from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
 import type { AxiosRequestConfig } from 'axios';
-
-type ProxyErrorCode =
-    | 'missing_api_url'
-    | 'missing_provider'
-    | 'unsupported_auth'
-    | 'unknown_provider'
-    | 'unsupported_provider'
-    | 'invalid_query_params'
-    | 'unknown_error'
-    | 'failed_to_get_connection'
-    | 'invalid_certificate_or_key_format'
-    | 'proxy_redirect_to_denied_host'
-    | 'base_url_override_disabled'
-    | 'base_url_override_not_allowed';
 
 export interface RetryReason {
     retry: boolean;
@@ -60,7 +50,9 @@ export class ProxyError extends Error {
     }
 }
 
-const methodDataAllowed = ['POST', 'PUT', 'PATCH', 'DELETE'];
+// PROPFIND/REPORT (WebDAV/CalDAV, e.g. Apple Calendar) are body-bearing like POST/PUT/PATCH/DELETE --
+// without this, the XML request body would be silently dropped for those methods.
+const methodDataAllowed = ['POST', 'PUT', 'PATCH', 'DELETE', 'PROPFIND', 'REPORT'];
 const providedHeaders: Lowercase<string>[] = ['user-agent'];
 
 /**
@@ -89,18 +81,20 @@ export function getAxiosConfiguration({
     proxyConfig,
     connection,
     integrationConfig,
-    outboundPolicy
+    outboundPolicy,
+    tracking
 }: {
     proxyConfig: ApplicationConstructedProxyConfiguration;
     connection: ConnectionForProxy;
     integrationConfig?: IntegrationConfigForProxy | undefined;
     outboundPolicy?: OutboundUrlPolicy | undefined;
+    tracking?: ProxyTracking | undefined;
 }): AxiosRequestConfig {
     if (proxyConfig.provider.integration_config) {
         proxyConfig = deriveIntegrationConfigProxy({ proxyConfig, integrationConfig });
     }
 
-    const url = buildProxyURL({ config: proxyConfig, connection });
+    const url = buildProxyURL({ config: proxyConfig, connection, tracking });
     if (proxyConfig.validateProxyRequestUrl) {
         proxyConfig.validateProxyRequestUrl({
             absoluteUrl: url,
@@ -114,7 +108,7 @@ export function getAxiosConfiguration({
     }
     // Merge proxy.body into proxyConfig.data before building headers so that any
     // body-signing headers (e.g. HMAC, AWS SigV4) are computed against the final body.
-    const injectedBody = buildProxyBody({ config: proxyConfig, connection });
+    const injectedBody = buildProxyBody({ config: proxyConfig, connection, tracking });
     if (injectedBody && methodDataAllowed.includes(proxyConfig.method)) {
         proxyConfig = { ...proxyConfig, data: mergeInjectedBody(proxyConfig.data, injectedBody) };
     }
@@ -193,6 +187,18 @@ export function getAxiosConfiguration({
                 );
             }
         }
+    }
+
+    if (
+        proxyConfig.provider.allow_unverified_https &&
+        // connection_config, not the provider template, so this is opt-in per connection, not for the whole integration
+        connection.connection_config?.['allowSelfSignedCert'] === 'true' &&
+        !axiosConfig.httpAgent &&
+        !axiosConfig.httpsAgent &&
+        outboundPolicy
+    ) {
+        axiosConfig.httpsAgent = buildUnverifiedHttpsAgent({ policy: outboundPolicy, allowSelfSignedCert: true });
+        axiosConfig.httpAgent = getSafeHttpAgents(outboundPolicy).httpAgent;
     }
 
     if (outboundPolicy) {
@@ -282,6 +288,7 @@ export function getProxyConfiguration({
         provider,
         providerName,
         providerConfigKey,
+        ...(internalConfig.monitoringContext ? { monitoringContext: internalConfig.monitoringContext } : {}),
         headers: headersCleaned,
         data,
         retries: retries || 0,
@@ -416,7 +423,15 @@ export function enforceProxyOutboundUrlPolicy({
 /**
  * Construct URL
  */
-export function buildProxyURL({ config, connection }: { config: ApplicationConstructedProxyConfiguration; connection: ConnectionForProxy }) {
+export function buildProxyURL({
+    config,
+    connection,
+    tracking
+}: {
+    config: ApplicationConstructedProxyConfiguration;
+    connection: ConnectionForProxy;
+    tracking?: ProxyTracking | undefined;
+}) {
     const { provider: { proxy: { base_url: templateApiBase } = {} } = {}, endpoint: apiEndpoint } = config;
 
     let apiBase = config.baseUrlOverride || templateApiBase;
@@ -457,13 +472,23 @@ export function buildProxyURL({ config, connection }: { config: ApplicationConst
     const baseFormatted = interpolateProxyUrlParts(normalizedBase);
     const endpointFormatted = normalizedEndpoint ? interpolateProxyUrlParts(normalizedEndpoint) : '';
 
-    const combinedUrl = [baseFormatted, endpointFormatted].filter(Boolean).join('/');
-    const fullEndpoint = interpolateIfNeeded(combinedUrl, {
+    const replacers = {
         ...(connectionCopyWithParsedConnectionConfig(connection) as unknown as Record<string, string>),
         ...connection.credentials
-    });
+    };
+    // Resolve the base independently: a fallback in the caller's endpoint must never discard it.
+    const resolvedBase = baseFormatted
+        ? config.baseUrlOverride
+            ? interpolateProxyTemplate(baseFormatted, replacers, config, connection, 'caller_base_url_override', tracking)
+            : interpolateIfNeeded(baseFormatted, replacers)
+        : '';
+    const resolvedEndpoint = endpointFormatted ? interpolateProxyTemplate(endpointFormatted, replacers, config, connection, 'caller_endpoint', tracking) : '';
+    const fullEndpoint = [resolvedBase, resolvedEndpoint].filter(Boolean).join('/');
 
     let url = new URL(fullEndpoint);
+    if (!resolvedBase || url.origin !== new URL(resolvedBase).origin) {
+        throw new ProxyError('invalid_proxy_url', 'Proxy request URL must match the configured base URL origin.');
+    }
     if (config.params) {
         if (typeof config.params === 'string') {
             if (fullEndpoint.includes('?')) {
@@ -495,7 +520,7 @@ export function buildProxyURL({ config, connection }: { config: ApplicationConst
             if (typeof value !== 'string') {
                 continue;
             }
-            const interpolated = interpolateIfNeeded(value, replacers);
+            const interpolated = interpolateProxyTemplate(value, replacers, config, connection, 'provider_query', tracking);
             if (!interpolated.includes('${')) {
                 url.searchParams.set(key, interpolated);
             }
@@ -506,10 +531,12 @@ export function buildProxyURL({ config, connection }: { config: ApplicationConst
 
 export function buildProxyBody({
     config,
-    connection
+    connection,
+    tracking
 }: {
     config: ApplicationConstructedProxyConfiguration;
     connection: ConnectionForProxy;
+    tracking?: ProxyTracking | undefined;
 }): Record<string, ProxyBodyValue> | null {
     if (!config.provider?.proxy?.body) {
         return null;
@@ -525,7 +552,7 @@ export function buildProxyBody({
     // (at any depth) any leaf whose placeholder didn't resolve, and any object left empty as a result.
     const buildValue = (value: unknown): ProxyBodyValue | null => {
         if (typeof value === 'string') {
-            const interpolated = interpolateIfNeeded(value, replacers);
+            const interpolated = interpolateProxyTemplate(value, replacers, config, connection, 'provider_body', tracking);
             return interpolated.includes('${') ? null : interpolated;
         }
 
@@ -598,7 +625,13 @@ function getRawBody(method: string, data: unknown): string {
     if (typeof data === 'string') return data.startsWith('?') ? data.slice(1) : data;
     if (Buffer.isBuffer(data)) return data.toString('utf8');
     if (data instanceof URLSearchParams) return data.toString();
-    if (typeof data === 'object' && !(data instanceof FormData)) return JSON.stringify(data);
+    if (typeof data === 'object' && !(data instanceof FormData)) {
+        try {
+            return JSON.stringify(data);
+        } catch {
+            return '';
+        }
+    }
     return '';
 }
 
@@ -610,6 +643,14 @@ export function buildCanonicalParams(method: string, data: unknown, queryString:
             .replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())
             .replace(/%[0-9a-f]{2}/g, (m) => m.toUpperCase());
 
+    const safeDecodeURIComponent = (s: string): string => {
+        try {
+            return decodeURIComponent(s);
+        } catch {
+            return s;
+        }
+    };
+
     const fromQueryString = (qs: string) =>
         qs
             .split('&')
@@ -617,8 +658,8 @@ export function buildCanonicalParams(method: string, data: unknown, queryString:
             .map((pair) => {
                 const i = pair.indexOf('=');
                 return {
-                    k: decodeURIComponent((i === -1 ? pair : pair.slice(0, i)).replace(/\+/g, '%20')),
-                    v: decodeURIComponent((i === -1 ? '' : pair.slice(i + 1)).replace(/\+/g, '%20'))
+                    k: safeDecodeURIComponent((i === -1 ? pair : pair.slice(0, i)).replace(/\+/g, '%20')),
+                    v: safeDecodeURIComponent((i === -1 ? '' : pair.slice(i + 1)).replace(/\+/g, '%20'))
                 };
             })
             .sort((a, b) => a.k.localeCompare(b.k))
@@ -787,16 +828,21 @@ export function buildProxyHeaders({
         const endpointQuery = parsedUrl.search.slice(1);
         const contentTypeHeader = Object.entries(config.headers ?? {}).find(([k]) => k.toLowerCase() === 'content-type');
         const contentType = contentTypeHeader ? String(contentTypeHeader[1]) : '';
+
+        // These exist for Duo's signing spec; only compute them when a header template actually
+        // uses them, since `params` parses the body as query-string-shaped and can throw otherwise.
+        const needsCanonicalParams = headerValues.some((value) => value.includes('${awsSigV4('));
+        const usesReplacer = (name: string) => needsCanonicalParams || headerValues.some((value) => value.includes(`\${${name}}`));
         const baseReplacers = {
             endpoint: config.endpoint,
             host: parsedUrl.host,
             path: endpointPath,
-            params: buildCanonicalParams(config.method, config.data, endpointQuery),
-            urlCanonicalParams: buildCanonicalParams('GET', undefined, endpointQuery),
-            bodyCanonicalParams: getRawBody(config.method, config.data),
+            query: endpointQuery,
+            ...(usesReplacer('params') && { params: buildCanonicalParams(config.method, config.data, endpointQuery) }),
+            ...(usesReplacer('urlCanonicalParams') && { urlCanonicalParams: buildCanonicalParams('GET', undefined, endpointQuery) }),
+            ...(usesReplacer('bodyCanonicalParams') && { bodyCanonicalParams: getRawBody(config.method, config.data) }),
             contentType
         };
-
         for (const [key, value] of Object.entries(config.provider.proxy.headers) as [Lowercase<string>, string][]) {
             if (value.includes('connectionConfig')) {
                 const interpolated = interpolateIfNeeded(value, {

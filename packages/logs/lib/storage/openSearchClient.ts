@@ -57,17 +57,8 @@ function splitSearchParams(params: LogsSearchParams): Parameters<OpenSearchClien
         ...(search_after !== undefined ? { search_after } : {}),
         ...(track_total_hits !== undefined ? { track_total_hits } : {})
     };
-    if (Object.keys(body).length === 0) {
-        return {
-            index,
-            ...(size !== undefined ? { size } : {})
-        };
-    }
-    return {
-        index,
-        ...(size !== undefined ? { size } : {}),
-        body
-    };
+    const target = { index, ignore_unavailable: true, ...(size !== undefined ? { size } : {}) };
+    return Object.keys(body).length === 0 ? target : { ...target, body };
 }
 
 function mapIndexParams<TBody extends LogsDocumentBody>(params: LogsIndexParams<TBody>): RequestParams.Index<TBody> {
@@ -133,7 +124,11 @@ export class OpenSearchLogsClient implements LogsStorageClient {
     private readonly client: OpenSearchClient;
 
     constructor(config: LogsStorageClientConfig) {
-        this.client = new OpenSearchClient(config);
+        if ('apiKey' in config.auth) {
+            throw new Error('OpenSearch logs storage does not support API key authentication');
+        }
+        const { serverless: _serverless, auth, ...clientConfig } = config;
+        this.client = new OpenSearchClient({ ...clientConfig, auth });
     }
 
     async search<TDocument, TAggregations>(params: LogsSearchParams): Promise<LogsSearchResponse<TDocument, TAggregations>> {

@@ -3,7 +3,7 @@ import type { AuditPolicy } from '../audit-trail/event.js';
 import type { DBInvitation } from '../invitations/db.js';
 import type { ApiUser } from '../user/api.js';
 import type { Role } from '../user/db.js';
-import type { DBTeam } from './db.js';
+import type { DBTeam, DBTeamInternalKeys } from './db.js';
 import type { Merge } from 'type-fest';
 
 export type GetTeam = ApiEndpoint<{
@@ -17,8 +17,6 @@ export type GetTeam = ApiEndpoint<{
             users: ApiTeamUser[];
             invitedUsers: ApiInvitation[];
             isAdminTeam: boolean;
-            // Whether MFA is available for this account. When false the dashboard hides per-member 2FA state.
-            mfaFeatureEnabled: boolean;
         };
     };
 }>;
@@ -28,7 +26,7 @@ export interface ApiTeamUser extends ApiUser {
 }
 
 export type ApiInvitation = Merge<Omit<DBInvitation, 'token'>, ApiTimestamps>;
-export type ApiTeam = Merge<DBTeam, ApiTimestamps>;
+export type ApiTeam = Merge<Omit<DBTeam, DBTeamInternalKeys>, ApiTimestamps>;
 
 export type PutTeam = ApiEndpoint<{
     Audit: AuditPolicy<'team', 'updated', 'account'>;

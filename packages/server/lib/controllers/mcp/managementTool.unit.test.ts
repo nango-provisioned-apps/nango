@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as z from 'zod/v4';
 
-import { getFlags } from '@nangohq/feature-flags';
-import { Err, Ok } from '@nangohq/utils';
+import { Err, flags, Ok } from '@nangohq/utils';
 
-import { audit } from '../../audit.js';
+import { audit, auditBackend } from '../../audit.js';
 import { defineManagementMcpTool } from './managementTool.js';
 import { PublicMcpError } from './utils.js';
 
@@ -19,7 +18,7 @@ const context = {
 
 const auditedContext = {
     account: { id: 1, uuid: 'account-uuid' },
-    environment: { id: 2, name: 'dev' },
+    environment: { id: 2, uuid: 'e0000000-0000-4000-8000-000000000002', name: 'dev' },
     grantedScopes: ['environment:mcp'],
     audit: {
         actor: { type: 'api_key', id: '7', display: 'Management key' },
@@ -32,12 +31,15 @@ type AuditedToolOutput = { data: { unique_key: string } };
 
 describe('defineManagementMcpTool', () => {
     afterEach(() => {
+        flags.hasAuditTrail = false;
+        auditBackend.configured = false;
         vi.restoreAllMocks();
     });
 
     it('passes parsed arguments to the tool handler', async () => {
         const tool = defineManagementMcpTool({
             name: 'test_tool',
+            title: 'Test Tool',
             description: 'Test tool',
             inputSchema: z.object({ limit: z.number().default(10) }).strict(),
             requiredScopes: { every: ['environment:mcp'] },
@@ -58,6 +60,7 @@ describe('defineManagementMcpTool', () => {
     it('returns a public error for invalid arguments', async () => {
         const tool = defineManagementMcpTool({
             name: 'test_tool',
+            title: 'Test Tool',
             description: 'Test tool',
             inputSchema: z.object({ limit: z.number().min(1) }).strict(),
             requiredScopes: { every: ['environment:mcp'] },
@@ -87,7 +90,8 @@ describe('defineManagementMcpTool', () => {
             expect(auditSpy).toHaveBeenCalledWith({
                 occurredAt: expect.any(String),
                 accountId: 1,
-                environment: { id: 2, display: 'dev' },
+                scope: 'environment',
+                environment: { id: 'e0000000-0000-4000-8000-000000000002', display: 'dev' },
                 actor: { type: 'api_key', id: '7', display: 'Management key' },
                 resource: 'integration',
                 action: 'created',
@@ -96,6 +100,49 @@ describe('defineManagementMcpTool', () => {
                 outcome: 'success',
                 metadata: { provider: 'github' }
             });
+        });
+    });
+
+    describe('dynamic audit', () => {
+        it.each([
+            { state: 'started' as const, action: 'started' },
+            { state: 'paused' as const, action: 'paused' }
+        ])('resolves the $action audit action from the raw state argument', async ({ state, action }) => {
+            const auditSpy = enableAudit();
+            const tool = dynamicAuditedTool();
+
+            const result = await tool.handler({ state, label: 'valid' }, auditedContext);
+
+            expect(result.isOk()).toBe(true);
+            await vi.waitFor(() => {
+                expect(auditSpy).toHaveBeenCalledWith(expect.objectContaining({ resource: 'sync', action, outcome: 'success' }));
+            });
+        });
+
+        it.each(['started', 'paused'] as const)('audits invalid arguments as a failed %s attempt when the state is valid', async (state) => {
+            const auditSpy = enableAudit();
+            const tool = dynamicAuditedTool();
+
+            const result = await tool.handler({ state, label: 42 }, auditedContext);
+
+            expect(result.isErr()).toBe(true);
+            await vi.waitFor(() => {
+                expect(auditSpy).toHaveBeenCalledWith(expect.objectContaining({ resource: 'sync', action: state, outcome: 'failure', targets: [] }));
+            });
+            expect(auditSpy.mock.calls[0]?.[0]).not.toHaveProperty('metadata');
+        });
+
+        it.each([
+            { name: 'invalid', args: { state: 'invalid', label: 'valid' } },
+            { name: 'missing', args: { label: 'valid' } }
+        ])('does not audit invalid arguments when the dynamic action is $name', async ({ args }) => {
+            const auditSpy = enableAudit();
+            const tool = dynamicAuditedTool();
+
+            const result = await tool.handler(args, auditedContext);
+
+            expect(result.isErr()).toBe(true);
+            expect(auditSpy).not.toHaveBeenCalled();
         });
     });
 
@@ -157,23 +204,23 @@ describe('defineManagementMcpTool', () => {
         expect(auditSpy.mock.calls[0]?.[0]).not.toHaveProperty('metadata');
     });
 
-    it('does not write audit events when the account feature is disabled', async () => {
-        const flagSpy = vi.spyOn(getFlags(), 'isAuditTrailEnabled').mockResolvedValue(false);
+    it('does not write audit events when the account is not entitled', async () => {
         const auditSpy = vi.spyOn(audit, 'record');
         const tool = auditedTool(() => Ok({ data: { unique_key: 'github' } }));
 
         const result = await tool.handler({ provider: 'github' }, auditedContext);
 
         expect(result.isOk()).toBe(true);
-        await vi.waitFor(() => expect(flagSpy).toHaveBeenCalledWith('account-uuid'));
         expect(auditSpy).not.toHaveBeenCalled();
     });
 
     it('does not audit tools that explicitly opt out', async () => {
-        const flagSpy = vi.spyOn(getFlags(), 'isAuditTrailEnabled');
+        flags.hasAuditTrail = true;
+        auditBackend.configured = true;
         const auditSpy = vi.spyOn(audit, 'record');
         const tool = defineManagementMcpTool({
             name: 'test_read_tool',
+            title: 'Test Read Tool',
             description: 'Test read-only tool',
             inputSchema: z.object({}).strict(),
             requiredScopes: { every: ['environment:mcp'] },
@@ -184,12 +231,12 @@ describe('defineManagementMcpTool', () => {
         const result = await tool.handler({}, auditedContext);
 
         expect(result.isOk()).toBe(true);
-        expect(flagSpy).not.toHaveBeenCalled();
         expect(auditSpy).not.toHaveBeenCalled();
     });
 
     it('does not change the tool result when the audit writer fails', async () => {
-        vi.spyOn(getFlags(), 'isAuditTrailEnabled').mockResolvedValue(true);
+        flags.hasAuditTrail = true;
+        auditBackend.configured = true;
         const auditSpy = vi.spyOn(audit, 'record').mockResolvedValue(Err(new Error('writer unavailable')));
         const tool = auditedTool(() => Ok({ data: { unique_key: 'github' } }));
 
@@ -201,13 +248,37 @@ describe('defineManagementMcpTool', () => {
 });
 
 function enableAudit() {
-    vi.spyOn(getFlags(), 'isAuditTrailEnabled').mockResolvedValue(true);
+    flags.hasAuditTrail = true;
+    auditBackend.configured = true;
     return vi.spyOn(audit, 'record').mockResolvedValue(Ok(undefined));
+}
+
+function dynamicAuditedTool() {
+    return defineManagementMcpTool({
+        name: 'test_dynamic_audit_tool',
+        title: 'Test Dynamic Audit Tool',
+        description: 'Test dynamic audit tool',
+        inputSchema: z.object({ state: z.enum(['started', 'paused']), label: z.string() }).strict(),
+        requiredScopes: { every: ['environment:mcp'] },
+        audit: {
+            kind: 'dynamic-audit',
+            policy: ({ args }) => {
+                if (typeof args !== 'object' || args === null) {
+                    return undefined;
+                }
+                const state = (args as Record<string, unknown>)['state'];
+                return state === 'started' || state === 'paused' ? { kind: 'audit', resource: 'sync', action: state, scope: 'environment' } : undefined;
+            },
+            metadata: ({ args }) => ({ providerConfigKey: args.label })
+        },
+        handler: () => Ok({ success: true })
+    });
 }
 
 function auditedTool(handler: () => Result<AuditedToolOutput>) {
     return defineManagementMcpTool<typeof auditedToolArgumentsSchema, AuditedToolOutput>({
         name: 'test_create_tool',
+        title: 'Test Create Tool',
         description: 'Test audited tool',
         inputSchema: auditedToolArgumentsSchema,
         requiredScopes: { every: ['environment:mcp'] },

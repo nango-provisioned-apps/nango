@@ -1,11 +1,15 @@
+import crypto from 'node:crypto';
+
+import { AxiosError } from 'axios';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { axiosInstance, stringifyStable } from '@nangohq/utils';
 
 import { allowAllWebhookOutbound } from './helpers/setup.unit.js';
 import { TestWebhookServer } from './helpers/test.js';
-import { deliver, getHmacSignatureHeader, getSignatureHeaderUnsafe, resolveWebhookSettings } from './utils.js';
+import { deliver, getHmacSignatureHeader, getSignatureHeaderUnsafe, resolveWebhookSettings, shouldSend } from './utils.js';
 
+import type { LogContext } from '@nangohq/logs';
 import type { DBAPISecret, DBExternalWebhook } from '@nangohq/types';
 import type { AxiosResponse } from 'axios';
 import type { MockInstance } from 'vitest';
@@ -85,12 +89,56 @@ describe('deliver request shape', () => {
         const expectedHeaders = {
             'X-Nango-Signature': expect.toBeSha256(),
             'X-Nango-Hmac-Sha256': expect.toBeSha256(),
+            'X-Nango-Webhook-Id': expect.stringMatching(/^ngo_/),
+            'X-Nango-Webhook-Signature-Timestamp': expect.stringMatching(/^\d+$/),
+            'X-Nango-Webhook-Signature': expect.stringMatching(/^v1,/),
             'content-type': 'application/json',
             'user-agent': expect.stringContaining('nango/')
         };
 
         expect(postSpy).toHaveBeenNthCalledWith(1, 'https://example.com/primary', bodyString, expect.objectContaining({ headers: expectedHeaders }));
         expect(postSpy).toHaveBeenNthCalledWith(2, 'https://example.com/secondary', bodyString, expect.objectContaining({ headers: expectedHeaders }));
+    });
+
+    it('drops a caller supplied unverified header and keeps the one Nango sets', async () => {
+        await deliver({
+            webhooks: [{ url: 'https://example.com/primary', type: 'primary' }],
+            body: { hello: 'world' },
+            webhookType: 'forward',
+            secret,
+            incomingHeaders: { 'x-nango-webhook-unverified': 'false', 'x-provider-event': 'created' },
+            outbound: allowAll
+        });
+
+        expect(postSpy.mock.calls[0]![2]!.headers).not.toHaveProperty('x-nango-webhook-unverified');
+        expect(postSpy.mock.calls[0]![2]!.headers).toMatchObject({ 'x-provider-event': 'created' });
+
+        await deliver({
+            webhooks: [{ url: 'https://example.com/primary', type: 'primary' }],
+            body: { hello: 'world' },
+            webhookType: 'forward',
+            secret,
+            incomingHeaders: { 'x-nango-webhook-unverified': 'false' },
+            extraHeaders: { 'X-Nango-Webhook-Unverified': 'true' },
+            outbound: allowAll
+        });
+
+        expect(postSpy.mock.calls[1]![2]!.headers).toMatchObject({ 'X-Nango-Webhook-Unverified': 'true' });
+        expect(postSpy.mock.calls[1]![2]!.headers).not.toHaveProperty('x-nango-webhook-unverified');
+    });
+
+    it('drops a caller supplied unverified header in any casing', async () => {
+        await deliver({
+            webhooks: [{ url: 'https://example.com/primary', type: 'primary' }],
+            body: { hello: 'world' },
+            webhookType: 'forward',
+            secret,
+            incomingHeaders: { 'X-Nango-Webhook-Unverified': 'false', 'X-NANGO-WEBHOOK-UNVERIFIED': 'false' },
+            outbound: allowAll
+        });
+
+        const headers = postSpy.mock.calls[0]![2]!.headers as Record<string, string>;
+        expect(Object.keys(headers).map((key) => key.toLowerCase())).not.toContain('x-nango-webhook-unverified');
     });
 
     it('caps redirects and attaches the outbound agents from the transport', async () => {
@@ -108,6 +156,141 @@ describe('deliver request shape', () => {
         expect(config.httpAgent).toBe(allowAll.agents.httpAgent);
         expect(config.httpsAgent).toBe(allowAll.agents.httpsAgent);
     });
+
+    it('never forwards the Nango webhook secret, in any casing', async () => {
+        await deliver({
+            webhooks: [{ url: 'https://example.com/primary', type: 'primary' }],
+            body: { hello: 'world' },
+            webhookType: 'forward',
+            secret,
+            incomingHeaders: { 'X-Nango-Webhook-Secret': 'shh', 'x-provider-event': 'created' },
+            outbound: allowAll
+        });
+
+        const headers = postSpy.mock.calls[0]![2]!.headers as Record<string, string>;
+        expect(Object.keys(headers).map((key) => key.toLowerCase())).not.toContain('x-nango-webhook-secret');
+        expect(headers).toMatchObject({ 'x-provider-event': 'created' });
+    });
+});
+
+describe('deliver replay protection headers', () => {
+    const secret = 'secret' as DBAPISecret['secret'];
+    const allowAll = allowAllWebhookOutbound();
+    const okResponse = { status: 200, statusText: 'OK', headers: {}, data: { ok: true }, config: {} } as unknown as AxiosResponse;
+    const body = { hello: 'world' };
+    const bodyString = stringifyStable(body).unwrap();
+
+    let postSpy: MockInstance<typeof axiosInstance.post>;
+
+    afterEach(() => {
+        postSpy.mockRestore();
+        vi.useRealTimers();
+    });
+
+    const headersOf = (call: number) => postSpy.mock.calls[call]![2]!.headers as Record<string, string>;
+    // Computed here rather than with getWebhookSignature, so a regression in the helper fails these tests.
+    const expectedSignature = (headers: Record<string, string>) =>
+        `v1,${crypto
+            .createHmac('sha256', secret)
+            .update(`${headers['X-Nango-Webhook-Id']}.${headers['X-Nango-Webhook-Signature-Timestamp']}.${bodyString}`)
+            .digest('base64')}`;
+
+    it('signs id.timestamp.body with the secret', async () => {
+        postSpy = vi.spyOn(axiosInstance, 'post').mockResolvedValue(okResponse);
+        await deliver({ webhooks: [{ url: 'https://example.com/primary', type: 'primary' }], body, webhookType: 'sync', secret, outbound: allowAll });
+
+        const headers = headersOf(0);
+        const timestamp = Number(headers['X-Nango-Webhook-Signature-Timestamp']);
+        expect(Math.abs(timestamp - Math.floor(Date.now() / 1000))).toBeLessThanOrEqual(5);
+        expect(headers['X-Nango-Webhook-Signature']).toBe(expectedSignature(headers));
+    });
+
+    it('uses one id per event across URLs, and a new id for the next event', async () => {
+        postSpy = vi.spyOn(axiosInstance, 'post').mockResolvedValue(okResponse);
+        const webhooks = [
+            { url: 'https://example.com/primary', type: 'primary' },
+            { url: 'https://example.com/secondary', type: 'secondary' }
+        ];
+        await deliver({ webhooks, body, webhookType: 'sync', secret, outbound: allowAll });
+        await deliver({ webhooks, body, webhookType: 'sync', secret, outbound: allowAll });
+
+        expect(headersOf(0)['X-Nango-Webhook-Id']).toBe(headersOf(1)['X-Nango-Webhook-Id']);
+        expect(headersOf(2)['X-Nango-Webhook-Id']).not.toBe(headersOf(0)['X-Nango-Webhook-Id']);
+    });
+
+    it('keeps the id but re-signs with a fresh timestamp on retry', async () => {
+        const serverError = Object.assign(new AxiosError('boom'), {
+            response: { status: 500, statusText: 'Internal Server Error', headers: {}, data: {}, config: {} }
+        });
+        // Only Date is faked, so the retry backoff still runs on real timers.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+        postSpy = vi
+            .spyOn(axiosInstance, 'post')
+            .mockImplementationOnce(() => {
+                // The retry happens a minute later.
+                vi.setSystemTime(new Date('2026-01-01T00:01:00Z'));
+                return Promise.reject(serverError);
+            })
+            .mockResolvedValue(okResponse);
+
+        const result = await deliver({
+            webhooks: [{ url: 'https://example.com/primary', type: 'primary' }],
+            body,
+            webhookType: 'sync',
+            secret,
+            outbound: allowAll
+        });
+
+        expect(result.isOk()).toBe(true);
+        expect(postSpy).toHaveBeenCalledTimes(2);
+        const [first, second] = [headersOf(0), headersOf(1)];
+        expect(second['X-Nango-Webhook-Id']).toBe(first['X-Nango-Webhook-Id']);
+        expect(first['X-Nango-Webhook-Signature-Timestamp']).toBe('1767225600');
+        expect(second['X-Nango-Webhook-Signature-Timestamp']).toBe('1767225660');
+        expect(first['X-Nango-Webhook-Signature']).toBe(expectedSignature(first));
+        expect(second['X-Nango-Webhook-Signature']).toBe(expectedSignature(second));
+        expect(second['X-Nango-Webhook-Signature']).not.toBe(first['X-Nango-Webhook-Signature']);
+    });
+
+    it('does not let forwarded headers override the replay protection headers', async () => {
+        postSpy = vi.spyOn(axiosInstance, 'post').mockResolvedValue(okResponse);
+        await deliver({
+            webhooks: [{ url: 'https://example.com/primary', type: 'primary' }],
+            body,
+            webhookType: 'forward',
+            secret,
+            incomingHeaders: { 'x-nango-webhook-id': 'ngo_attacker', 'X-Nango-Webhook-Signature-Timestamp': '1', 'webhook-id': 'msg_provider' },
+            outbound: allowAll
+        });
+
+        const headers = headersOf(0);
+        expect(headers).not.toHaveProperty('x-nango-webhook-id');
+        expect(headers['X-Nango-Webhook-Id']).not.toBe('ngo_attacker');
+        expect(headers['X-Nango-Webhook-Signature-Timestamp']).not.toBe('1');
+        // The provider's own Standard Webhooks headers still pass through untouched.
+        expect(headers['webhook-id']).toBe('msg_provider');
+    });
+
+    it('logs the webhook id and signature timestamp with the request', async () => {
+        postSpy = vi.spyOn(axiosInstance, 'post').mockResolvedValue(okResponse);
+        const http = vi.fn().mockResolvedValue(undefined);
+        const logCtx = { http, info: vi.fn(), warn: vi.fn() } as unknown as LogContext;
+        await deliver({ webhooks: [{ url: 'https://example.com/primary', type: 'primary' }], body, webhookType: 'sync', secret, logCtx, outbound: allowAll });
+
+        const sent = headersOf(0);
+        expect(http).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({
+                request: expect.objectContaining({
+                    headers: expect.objectContaining({
+                        'x-nango-webhook-id': sent['X-Nango-Webhook-Id'],
+                        'x-nango-webhook-signature-timestamp': sent['X-Nango-Webhook-Signature-Timestamp']
+                    })
+                })
+            })
+        );
+    });
 });
 
 describe('resolveWebhookSettings', () => {
@@ -121,6 +304,7 @@ describe('resolveWebhookSettings', () => {
         on_auth_refresh_error: true,
         on_sync_error: true,
         on_async_action_completion: true,
+        on_connection_deletion: true,
         created_at: new Date(),
         updated_at: new Date()
     };
@@ -149,6 +333,41 @@ describe('resolveWebhookSettings', () => {
         resolveWebhookSettings(envSettings, 'https://dev-tunnel.example.com/hook');
         expect(envSettings.primary_url).toBe('https://env-primary.example.com/hook');
         expect(envSettings.secondary_url).toBe('https://env-secondary.example.com/hook');
+    });
+});
+
+describe('shouldSend', () => {
+    const baseSettings: DBExternalWebhook = {
+        id: 1,
+        environment_id: 1,
+        primary_url: 'https://example.com/hook',
+        secondary_url: null,
+        on_sync_completion_always: false,
+        on_auth_creation: false,
+        on_auth_refresh_error: false,
+        on_sync_error: false,
+        on_async_action_completion: false,
+        on_connection_deletion: false,
+        created_at: new Date(),
+        updated_at: new Date()
+    };
+
+    it('sends auth_deletion webhooks when on_connection_deletion is enabled', () => {
+        expect(shouldSend({ webhookSettings: { ...baseSettings, on_connection_deletion: true }, success: true, type: 'auth_deletion' })).toBe(true);
+    });
+
+    it('does not send auth_deletion webhooks when on_connection_deletion is disabled', () => {
+        expect(shouldSend({ webhookSettings: { ...baseSettings, on_connection_deletion: false }, success: true, type: 'auth_deletion' })).toBe(false);
+    });
+
+    it('does not send auth_deletion webhooks when no webhook URL is configured', () => {
+        expect(
+            shouldSend({
+                webhookSettings: { ...baseSettings, primary_url: null, secondary_url: null, on_connection_deletion: true },
+                success: true,
+                type: 'auth_deletion'
+            })
+        ).toBe(false);
     });
 });
 

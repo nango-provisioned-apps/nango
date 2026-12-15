@@ -1,6 +1,6 @@
 {
     "name": "@nangohq/providers",
-    "version": "0.71.4",
+    "version": "0.72.10",
     "description": "Nango's providers.yaml and getters",
     "type": "module",
     "main": "./dist/index.js",
@@ -13,8 +13,8 @@
         "directory": "packages/providers"
     },
     "devDependencies": {
-        "@nangohq/types": "0.71.4",
-        "vitest": "4.1.9"
+        "@nangohq/types": "0.72.10",
+        "vitest": "4.1.12"
     },
     "files": [
         "dist/**/*",
@@ -22,6 +22,6 @@
         "providers.scopes.yaml"
     ],
     "dependencies": {
-        "js-yaml": "4.3.0"
+        "js-yaml": "4.3.2"
     }
 }

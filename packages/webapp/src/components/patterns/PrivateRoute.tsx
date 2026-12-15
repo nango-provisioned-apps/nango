@@ -1,26 +1,21 @@
 import { useEffect, useState } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
 
-import { permissions } from '@nangohq/authz';
-
-import { useEnvironment } from '../../hooks/useEnvironment';
 import { useMeta } from '../../hooks/useMeta';
 import { usePermissions } from '../../hooks/usePermissions';
 import { useUser } from '../../hooks/useUser';
 import PageEnvironmentUnauthorized from '../../pages/PageEnvironmentUnauthorized';
 import PageNotFound from '../../pages/PageNotFound';
 import { useStore } from '../../store';
-import { useAnalyticsIdentify } from '../../utils/analytics';
-import { isNonEnvPath } from '../../utils/routes';
+import { isNonEnvPath, signinPathWithNext } from '../../utils/routes';
 
 export const PrivateRoute: React.FC = () => {
     const { user, loading: loadingUser, error: userError } = useUser();
-    const { data, error: metaError, isLoading: loadingMeta } = useMeta(!!user);
+    const { data } = useMeta(!!user);
     const meta = data?.data;
     const [notFoundEnv, setNotFoundEnv] = useState(false);
     const [unauthorizedEnv, setUnauthorizedEnv] = useState(false);
     const [ready, setReady] = useState(false);
-    const identify = useAnalyticsIdentify();
     const { can } = usePermissions();
     const location = useLocation();
 
@@ -29,11 +24,9 @@ export const PrivateRoute: React.FC = () => {
     const setBaseUrl = useStore((state) => state.setBaseUrl);
     const setDebugMode = useStore((state) => state.setDebugMode);
     const setEnv = useStore((state) => state.setEnv);
-    const { data: environmentData } = useEnvironment(env);
-    const environmentAndAccount = environmentData?.environmentAndAccount;
 
     useEffect(() => {
-        if (!meta || metaError) {
+        if (!meta) {
             return;
         }
 
@@ -41,10 +34,11 @@ export const PrivateRoute: React.FC = () => {
         setBaseUrl(meta.baseUrl);
         setDebugMode(meta.debugMode);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [meta, metaError]);
+    }, [meta]);
 
     useEffect(() => {
-        if (!meta || metaError) {
+        // The env check below reads the user's grants; deciding before they land bounces the user.
+        if (!meta || !user) {
             return;
         }
 
@@ -60,8 +54,10 @@ export const PrivateRoute: React.FC = () => {
             }
         }
 
+        const matchedEnv = meta.environments.find(({ name }) => name === currentEnv);
+
         // The store set does not match available envs
-        if (!meta.environments.find(({ name }) => name === currentEnv)) {
+        if (!matchedEnv) {
             if (currentEnv !== 'dev' && meta.environments.find(({ name }) => name === 'dev')) {
                 // If the specified env is not dev and it's available we set the store value so the back home button works
                 // because of self hosting we can't assume dev is always there
@@ -73,35 +69,33 @@ export const PrivateRoute: React.FC = () => {
 
             // Only show the not-found page for env-specific paths
             setNotFoundEnv(!nonEnvPath);
+        } else if (!can('environment:settings:read', matchedEnv)) {
+            const fallback = meta.environments.find((environment) => environment.name !== currentEnv && can('environment:settings:read', environment));
+            setEnv(fallback ? fallback.name : meta.environments[0].name);
+            // Only show the unauthorized page for env-specific paths
+            setUnauthorizedEnv(!nonEnvPath);
+            setNotFoundEnv(false);
         } else {
-            const matchedEnv = meta.environments.find(({ name }) => name === currentEnv);
-            if (matchedEnv?.is_production && !can(permissions.canAccessProdEnvironment)) {
-                // User navigated directly to a production env they don't have access to
-                const fallback = meta.environments.find(({ name, is_production }) => name !== currentEnv && !is_production);
-                setEnv(fallback ? fallback.name : meta.environments[0].name);
-                // Only show the unauthorized page for env-specific paths
-                setUnauthorizedEnv(!nonEnvPath);
-            } else {
-                setEnv(currentEnv);
-                setUnauthorizedEnv(false);
-            }
+            setEnv(currentEnv);
+            setUnauthorizedEnv(false);
             setNotFoundEnv(false);
         }
 
         // it's ready when datastore and path are finally reconciliated
         setReady(true);
-    }, [meta, loadingMeta, env, metaError, setEnv, can, location.pathname]);
+    }, [meta, env, setEnv, can, user, location.pathname]);
 
-    useEffect(() => {
-        if (user && environmentAndAccount && meta && !meta.debugMode) {
-            identify(user);
-        }
-    }, [user, environmentAndAccount, meta, identify]);
-
-    if (userError || metaError) {
-        return <Navigate to="/signin" replace />;
+    if (loadingUser) {
+        return null;
     }
-    if (loadingUser || loadingMeta || !ready) {
+    if (!user) {
+        if (userError) {
+            // Only a missing user goes to /signin. SignedOutRoute sends a loaded user straight back, and the two loop.
+            return <Navigate to={signinPathWithNext(location)} replace />;
+        }
+        return null;
+    }
+    if (!meta || !ready) {
         return null;
     }
 

@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { nanoid } from '@nangohq/utils';
 
 import { getTestDbClient } from '../db/helpers.test.js';
-import { isDuplicateTaskNameError } from '../errors.js';
+import { DuplicateTaskNameError, isDuplicateTaskNameError } from '../errors.js';
 import { taskStates } from '../types.js';
 import * as groupOverrides from './groupOverrides.js';
 import * as tasks from './tasks.js';
@@ -90,6 +90,49 @@ describe('Task', () => {
         expect(res.created.map((t) => t.name).sort()).toEqual(['Also not capped', 'Not capped']);
         expect(res.discarded.map((d) => ({ name: d.props.name, reason: d.reason }))).toEqual([{ name: 'Capped', reason: 'capped' }]);
     });
+    it('should override the task cap independently for an existing group', async () => {
+        const groupKey = nanoid();
+        const defaultGroupKey = nanoid();
+        const groupMaxConcurrency = 5;
+        const initial = (
+            await tasks.create(
+                db,
+                [
+                    { ...props, groupKey, groupMaxConcurrency, name: 'Override 1' },
+                    { ...props, groupKey: defaultGroupKey, groupMaxConcurrency, name: 'Default 1' }
+                ],
+                { groupTaskCap: 1 }
+            )
+        ).unwrap();
+        expect(initial.created).toHaveLength(2);
+
+        (await groupOverrides.upsert(db, { groupKey, taskCap: 2 })).unwrap();
+        (await groupOverrides.upsert(db, { groupKey, maxConcurrency: 3 })).unwrap();
+
+        const res = (
+            await tasks.create(
+                db,
+                [
+                    { ...props, groupKey, groupMaxConcurrency, name: 'Override 2' },
+                    { ...props, groupKey, groupMaxConcurrency, name: 'Override capped' },
+                    { ...props, groupKey: defaultGroupKey, groupMaxConcurrency, name: 'Default capped' }
+                ],
+                { groupTaskCap: 1 }
+            )
+        ).unwrap();
+
+        expect(res.created.map((task) => task.name)).toEqual(['Override 2']);
+        expect(res.discarded.map((discarded) => discarded.props.name)).toEqual(['Override capped', 'Default capped']);
+        expect(res.created[0]?.groupMaxConcurrency).toBe(3);
+        expect(res.discarded).toMatchObject([
+            { reason: 'capped', error: { name: 'TaskCapExceededError', groupKey, cap: 2 } },
+            { reason: 'capped', error: { name: 'TaskCapExceededError', groupKey: defaultGroupKey, cap: 1 } }
+        ]);
+
+        (await groupOverrides.upsert(db, { groupKey, taskCap: null })).unwrap();
+        const afterClear = (await tasks.create(db, [{ ...props, groupKey, groupMaxConcurrency, name: 'Global cap' }], { groupTaskCap: 3 })).unwrap();
+        expect(afterClear.created[0]).toMatchObject({ name: 'Global cap', groupMaxConcurrency: 3 });
+    });
     it('should error on unique-name collision', async () => {
         const name = `dup-${nanoid()}`;
         const first = await tasks.create(db, [{ ...props, name }]);
@@ -119,6 +162,7 @@ describe('Task', () => {
         expect(res.created).toHaveLength(1);
         expect(res.created[0]?.name).toBe(newName);
         expect(res.discarded.map((d) => ({ name: d.props.name, reason: d.reason }))).toEqual([{ name: existingName, reason: 'duplicate' }]);
+        expect(res.discarded[0]).toMatchObject({ error: expect.any(DuplicateTaskNameError) });
     });
     it('should distinguish capped from duplicate discards when onConflict is "skip"', async () => {
         const groupKey = nanoid();
@@ -394,6 +438,36 @@ describe('Task', () => {
                 await createTask(db, { groupKey: 'sync:environment:1', groupMaxConcurrency: 5 });
             }
             expect((await tasks.getGroupsWithBackpressure(db, { limit: 10 })).unwrap()).toEqual([{ group_key: 'sync:environment:1', queued: 3 }]);
+        });
+    });
+    describe('concurrencyPerGroup', () => {
+        it('counts started tasks per group, leaving out other states', async () => {
+            await startTask(db, { groupKey: 'sync:environment:1' });
+            await startTask(db, { groupKey: 'sync:environment:1' });
+            await startTask(db, { groupKey: 'action:environment:1' });
+            await createTask(db, { groupKey: 'action:environment:1' }); // tasks in the backlog do not count towards concurrency
+
+            // tasks that are started and terminated between snapshots are not counted
+            const succeeded = await startTask(db, { groupKey: 'sync:environment:3' });
+            await succeedTask(db, succeeded.id);
+
+            const counts = (await tasks.concurrencyPerGroup(db, { queryTimeoutMs: 1000 })).unwrap();
+            expect(counts).toEqual(
+                new Map([
+                    ['sync:environment:1', 2],
+                    ['action:environment:1', 1]
+                ])
+            );
+        });
+        it('returns an error when the count exceeds the query timeout', async () => {
+            // Holding an exclusive lock makes the count wait, which triggers the timeout.
+            const blocker = await db.transaction();
+            try {
+                await blocker.raw(`LOCK TABLE ${tasks.TASKS_TABLE} IN ACCESS EXCLUSIVE MODE`);
+                expect((await tasks.concurrencyPerGroup(db, { queryTimeoutMs: 100 })).isErr()).toBe(true);
+            } finally {
+                await blocker.rollback();
+            }
         });
     });
     describe('concurrency overrides', () => {

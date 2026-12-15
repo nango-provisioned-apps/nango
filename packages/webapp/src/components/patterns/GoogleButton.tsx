@@ -1,4 +1,5 @@
 import { apiFetch } from '../../utils/api';
+import { readSignupAcquisition } from '../../utils/signupAcquisition';
 
 import type { PostManagedSignup } from '@nangohq/types';
 
@@ -7,13 +8,19 @@ interface Props {
     setServerErrorMessage: (message: string) => void;
     invitedAccountID?: number;
     token?: string;
+    returnTo?: string;
 }
 
-export default function GoogleButton({ text, setServerErrorMessage, token }: Props) {
+export default function GoogleButton({ text, setServerErrorMessage, token, returnTo }: Props) {
     const googleLogin = async () => {
         const res = await apiFetch(`/api/v1/account/managed/signup`, {
             method: 'POST',
-            body: JSON.stringify({ provider: 'GoogleOAuth', token })
+            body: JSON.stringify({
+                provider: 'GoogleOAuth',
+                token,
+                returnTo: token ? undefined : returnTo,
+                acquisition: readSignupAcquisition()
+            })
         });
 
         if (res.status === 200) {

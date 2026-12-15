@@ -1,13 +1,20 @@
+import * as z from 'zod';
+
 import db from '@nangohq/database';
-import { acceptInvitation, accountService, expirePreviousInvitations, getInvitation, userService } from '@nangohq/shared';
-import { basePublicUrl, flagHasUsage, nanoid, normalizeEmail, report } from '@nangohq/utils';
+import { acceptInvitation, accountService, expirePreviousInvitations, getInvitation, userService, validateInvitation } from '@nangohq/shared';
+import { basePublicUrl, Err, flagHasUsage, nanoid, Ok, report } from '@nangohq/utils';
 
 import { envs } from '../../../../env.js';
-import { linkBillingCustomer, linkBillingFreeSubscription } from '../../../../utils/billing.js';
+import { parseAnalyticsSessionId } from '../../../../middleware/productTracking.middleware.js';
+import { identifyAccountMembership } from '../../../../services/accountAnalytics.service.js';
+import { linkNewTeamToBilling } from '../../../../utils/billing.js';
+import { isDisposableEmail } from '../../../../utils/disposableEmail.js';
+import { signupAcquisitionSchema } from '../../../../utils/signupAcquisition.js';
+import { signupAdvertisingFromRequest } from '../../../../utils/signupAdvertising.js';
 import { loginOrStartPendingMfa } from '../mfa/login.js';
+import { isOAuthConsentReturnTo, safeReturnTo } from '../returnTo.js';
 
-import type { InviteAccountState } from './postSignup.js';
-import type { DBInvitation, DBTeam } from '@nangohq/types';
+import type { DBInvitation, DBTeam, Result, SignupAcquisition } from '@nangohq/types';
 import type { User, WorkOS } from '@workos-inc/node';
 import type { Request, Response } from 'express';
 
@@ -16,7 +23,7 @@ interface FinalizeManagedAuthParams {
     res: Response;
     authorizedUser: User;
     organizationId?: string | undefined;
-    workos: Pick<WorkOS, 'organizations'>;
+    workos: Pick<WorkOS, 'get'>;
     state?: string | undefined;
     responseMode?: 'json' | 'redirect';
 }
@@ -36,13 +43,52 @@ interface ManagedAuthVerificationRequiredError {
     };
 }
 
+export interface InviteAccountState {
+    token?: string | undefined;
+    returnTo?: string | undefined;
+    acquisition?: SignupAcquisition | undefined;
+    analyticsSessionId?: string | undefined;
+}
+
+const MAX_MANAGED_AUTH_STATE_LENGTH = 16384;
+
+function encodeBoundedState(state: InviteAccountState): string {
+    if (!Object.keys(state).length) return '';
+    const encoded = Buffer.from(JSON.stringify(state)).toString('base64');
+    return encoded.length <= MAX_MANAGED_AUTH_STATE_LENGTH ? encoded : '';
+}
+
+export function encodeManagedAuthState(state: InviteAccountState): string {
+    const continuation: InviteAccountState = {};
+    if (state.token) continuation.token = state.token;
+    else if (state.returnTo) continuation.returnTo = state.returnTo;
+    if (state.analyticsSessionId) continuation.analyticsSessionId = state.analyticsSessionId;
+
+    if (state.acquisition) {
+        const withAcquisition = encodeBoundedState({ ...continuation, acquisition: state.acquisition });
+        if (withAcquisition) return withAcquisition;
+    }
+    // Optional analytics must never displace the signup continuation.
+    return encodeBoundedState(continuation);
+}
+
 export function parseManagedAuthState(state: string): InviteAccountState | null {
     try {
-        const res = JSON.parse(Buffer.from(state, 'base64').toString('ascii'));
-        if (!res || !(typeof res === 'object') || !('token' in res)) {
-            return null;
-        }
-        return res as InviteAccountState;
+        if (state.length > MAX_MANAGED_AUTH_STATE_LENGTH) return null;
+        const parsed = JSON.parse(Buffer.from(state, 'base64').toString('utf8')) as unknown;
+        if (!parsed || typeof parsed !== 'object') return null;
+        const candidate = parsed as Record<string, unknown>;
+        if (candidate['token'] !== undefined && typeof candidate['token'] !== 'string') return null;
+        if (candidate['returnTo'] !== undefined && typeof candidate['returnTo'] !== 'string') return null;
+
+        const result: InviteAccountState = {};
+        if (typeof candidate['token'] === 'string') result.token = candidate['token'];
+        else if (typeof candidate['returnTo'] === 'string') result.returnTo = safeReturnTo(candidate['returnTo']);
+        const acquisition = signupAcquisitionSchema.parse(candidate['acquisition']);
+        if (acquisition) result.acquisition = acquisition;
+        const analyticsSessionId = parseAnalyticsSessionId(candidate['analyticsSessionId']);
+        if (analyticsSessionId) result.analyticsSessionId = analyticsSessionId;
+        return Object.keys(result).length ? result : null;
     } catch {
         return null;
     }
@@ -118,18 +164,34 @@ export async function finalizeManagedAuthentication({
     responseMode = 'redirect'
 }: FinalizeManagedAuthParams): Promise<void> {
     const state = parseManagedAuthState(encodedState || '');
+    if (state?.analyticsSessionId) {
+        res.locals['analyticsSessionId'] = state.analyticsSessionId;
+    }
     let invitation: DBInvitation | null = null;
     if (state?.token) {
-        invitation = await getInvitation(state.token);
-        if (!invitation || normalizeEmail(invitation.email) !== normalizeEmail(authorizedUser.email)) {
-            res.status(400).send({ error: { code: 'not_found', message: 'Invitation does not exist or is expired' } });
+        const validatedInvitation = validateInvitation(await getInvitation(state.token), authorizedUser.email);
+        if (validatedInvitation.isErr()) {
+            res.status(400).send({ error: { code: validatedInvitation.error.code, message: validatedInvitation.error.message } });
             return;
         }
+        invitation = validatedInvitation.value;
     }
 
     let isNewTeam = true;
     let isNewUser = false;
     let user = await userService.getUserByEmail(authorizedUser.email);
+    // Google identifies the user at this point. An OAuth consent request may only continue for an
+    // existing Nango user, so stop before the normal managed-auth flow creates an account.
+    if (!user && isOAuthConsentReturnTo(state?.returnTo)) {
+        clearManagedAuthEmailVerification(req);
+        req.audit = { ...req.audit, managedSignup: false };
+
+        const signinUrl = new URL('/signin', basePublicUrl);
+        signinUrl.searchParams.set('error', 'oauth_signup_not_allowed');
+        signinUrl.searchParams.set('next', state.returnTo);
+        respondWithSuccess(res, signinUrl.href, responseMode);
+        return;
+    }
     if (!user) {
         isNewUser = true;
         let account: DBTeam;
@@ -147,15 +209,27 @@ export async function finalizeManagedAuthentication({
             isNewTeam = false;
             account = (await accountService.getAccountById(db.knex, invitation.account_id))!;
         } else if (organizationId) {
-            const organization = await workos.organizations.getOrganization(organizationId);
+            // The organization's WorkOS external ID, set by Nango in the WorkOS dashboard to the account UUID,
+            // decides which account SSO users join.
+            const linkedAccount = await getAccountLinkedToOrganization(workos, organizationId);
+            if (linkedAccount.isErr()) {
+                report(linkedAccount.error, { organizationId });
+                if (linkedAccount.error.reason === 'workos_request_failed') {
+                    res.status(500).send({ error: { code: 'server_error', message: 'Failed to load SSO organization' } });
+                    return;
+                }
 
-            const resAccount = await accountService.getOrCreateAccount(organization.name);
-            if (!resAccount) {
-                res.status(500).send({ error: { code: 'error_creating_account', message: 'Failed to create account' } });
+                clearManagedAuthEmailVerification(req);
+                req.audit = { ...req.audit, managedSignup: false };
+
+                const signinUrl = new URL('/signin', basePublicUrl);
+                signinUrl.searchParams.set('error', 'sso_organization_not_linked');
+                respondWithSuccess(res, signinUrl.href, responseMode);
                 return;
             }
 
-            account = resAccount;
+            account = linkedAccount.value;
+            isNewTeam = false;
             await expirePreviousInvitations({ accountId: account.id, email: authorizedUser.email, trx: db.knex });
         } else {
             if (!envs.AUTH_ALLOW_SIGNUP) {
@@ -163,7 +237,25 @@ export async function finalizeManagedAuthentication({
                 return;
             }
 
-            const resAccount = await accountService.createAccount({ name, email: authorizedUser.email });
+            if (isDisposableEmail(authorizedUser.email)) {
+                clearManagedAuthEmailVerification(req);
+                req.audit = { ...req.audit, managedSignup: false };
+
+                const signinUrl = new URL('/signin', basePublicUrl);
+                signinUrl.searchParams.set('error', 'disposable_email');
+                if (state?.returnTo) {
+                    signinUrl.searchParams.set('next', state.returnTo);
+                }
+                respondWithSuccess(res, signinUrl.href, responseMode);
+                return;
+            }
+
+            const resAccount = await accountService.createAccount({
+                name,
+                email: authorizedUser.email,
+                acquisition: state?.acquisition,
+                advertising: signupAdvertisingFromRequest(req, authorizedUser.email)
+            });
             if (!resAccount) {
                 res.status(500).send({ error: { code: 'error_creating_account', message: 'Failed to create account' } });
                 return;
@@ -186,23 +278,16 @@ export async function finalizeManagedAuthentication({
             res.status(500).send({ error: { code: 'error_creating_user', message: 'There was a problem creating the user. Please reach out to support.' } });
             return;
         }
+        void identifyAccountMembership(account.id);
 
         if (isNewTeam && flagHasUsage) {
-            const linkOrbCustomerRes = await linkBillingCustomer(account, user);
-            if (linkOrbCustomerRes.isErr()) {
-                report(linkOrbCustomerRes.error);
-            } else {
-                const linkOrbSubscriptionRes = await linkBillingFreeSubscription(account);
-                if (linkOrbSubscriptionRes.isErr()) {
-                    report(linkOrbSubscriptionRes.error);
-                }
-            }
+            await linkNewTeamToBilling(account, user);
         }
     }
 
     clearManagedAuthEmailVerification(req);
 
-    let destination = '/';
+    let destination = state?.token ? '/' : (state?.returnTo ?? '/');
     try {
         if (invitation && isNewUser) {
             // New user with an invitation: created directly in the invited team, auto-accept and proceed
@@ -210,8 +295,8 @@ export async function finalizeManagedAuthentication({
         } else if (invitation) {
             // Existing user with an invitation: let them explicitly accept or decline on the invite page
             destination = `/signup/${invitation.token}`;
-        } else if (isNewUser) {
-            // New user without an invitation: redirect to account discovery onboarding
+        } else if (user.account_discovery_pending && (!state?.returnTo || state.returnTo === '/')) {
+            // Only reaching onboarding clears the flag, so a destination defers this to the next sign-in.
             destination = '/onboarding/account-discovery';
         }
     } catch (err) {
@@ -232,9 +317,49 @@ export async function finalizeManagedAuthentication({
         return;
     }
 
-    req.auditManagedSignup = isNewUser;
+    req.audit = { ...req.audit, managedSignup: isNewUser };
 
     respondWithSuccess(res, `${basePublicUrl}${destination}`, responseMode);
+}
+
+const workosOrganizationSchema = z.object({ external_id: z.string().uuid().nullish() });
+
+type OrganizationLinkFailure = 'workos_request_failed' | 'invalid_organization_payload' | 'external_id_missing' | 'account_not_found';
+
+class OrganizationLinkError extends Error {
+    constructor(
+        public readonly reason: OrganizationLinkFailure,
+        options?: { cause?: unknown }
+    ) {
+        super(`sso_organization_not_linked: ${reason}`, options);
+        this.name = 'OrganizationLinkError';
+    }
+}
+
+/**
+ * WorkOS SDK 6.x drops `external_id` from organizations, so read the raw API response.
+ */
+async function getAccountLinkedToOrganization(workos: Pick<WorkOS, 'get'>, organizationId: string): Promise<Result<DBTeam, OrganizationLinkError>> {
+    let data: unknown;
+    try {
+        ({ data } = await workos.get<unknown>(`/organizations/${encodeURIComponent(organizationId)}`));
+    } catch (err) {
+        return Err(new OrganizationLinkError('workos_request_failed', { cause: err }));
+    }
+
+    const parsed = workosOrganizationSchema.safeParse(data);
+    if (!parsed.success) {
+        return Err(new OrganizationLinkError('invalid_organization_payload', { cause: parsed.error }));
+    }
+    if (!parsed.data.external_id) {
+        return Err(new OrganizationLinkError('external_id_missing'));
+    }
+
+    const account = await accountService.getAccountByUUID(parsed.data.external_id);
+    if (!account) {
+        return Err(new OrganizationLinkError('account_not_found'));
+    }
+    return Ok(account);
 }
 
 function respondWithSuccess(res: Response, url: string, responseMode: 'json' | 'redirect') {

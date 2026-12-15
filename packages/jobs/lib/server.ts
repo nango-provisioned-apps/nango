@@ -1,8 +1,10 @@
 import express from 'express';
 
+import { INTERNAL_SERVICE_AUDIENCE_JOBS, internalServiceAuthMiddleware, requireParamBinding, requireScope } from '@nangohq/internal-auth';
 import { serverRequestSizeLimit } from '@nangohq/nango-orchestrator';
 import { createRoute } from '@nangohq/utils';
 
+import { envs } from './env.js';
 import { routeHandler as getHealthHandler } from './routes/getHealth.js';
 import { routeHandler as postIdleHandler } from './routes/runners/postIdle.js';
 import { routeHandler as postRegisterHandler } from './routes/runners/postRegister.js';
@@ -14,13 +16,15 @@ import type { NextFunction, Request, Response } from 'express';
 
 export const server = express();
 
-server.use(express.json({ limit: serverRequestSizeLimit }));
-
 createRoute(server, getHealthHandler);
-createRoute(server, postIdleHandler);
-createRoute(server, postRegisterHandler);
-createRoute(server, putTaskHandler);
-createRoute(server, postHeartbeatHandler);
+server.use(internalServiceAuthMiddleware({ audience: INTERNAL_SERVICE_AUDIENCE_JOBS, envs }));
+server.use(express.json({ limit: serverRequestSizeLimit }));
+createRoute(server, postIdleHandler, { middleware: [requireParamBinding(envs, 'nodeId')] });
+createRoute(server, postRegisterHandler, { middleware: [requireParamBinding(envs, 'nodeId')] });
+createRoute(server, putTaskHandler, { middleware: [requireParamBinding(envs, 'taskId'), requireScope(envs, 'jobs:putTask')] });
+createRoute(server, postHeartbeatHandler, {
+    middleware: [requireParamBinding(envs, 'taskId'), requireScope(envs, 'jobs:heartbeat')]
+});
 
 server.use((err: any, _req: Request, res: Response<ResDefaultErrors>, _next: NextFunction) => {
     if (err instanceof Error) {

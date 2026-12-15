@@ -1,12 +1,12 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import db from '@nangohq/database';
-import { seeders, userService } from '@nangohq/shared';
+import { errorNotificationService, seeders, userService } from '@nangohq/shared';
 import { flags } from '@nangohq/utils';
 
 import { authenticateUser, runServer } from '../utils/tests.js';
 
-import type { DBEnvironment } from '@nangohq/types';
+import type { DBEnvironment, DBSyncConfig } from '@nangohq/types';
 
 let api: Awaited<ReturnType<typeof runServer>>;
 
@@ -14,9 +14,11 @@ describe('authz integration', () => {
     beforeAll(async () => {
         api = await runServer();
         flags.hasAuthRoles = true;
+        // The audit-trail route is entitlement-gated too; keep it on so these cases exercise authz, not the gate.
     });
     afterAll(() => {
         api.server.close();
+        vi.restoreAllMocks();
     });
     afterEach(() => {
         flags.hasAuthRoles = true;
@@ -24,7 +26,7 @@ describe('authz integration', () => {
 
     // ── Helpers ──────────────────────────────────────────────
     async function seedAccountWithProdEnv() {
-        const { account, env, user } = await seeders.seedAccountEnvAndUser({ plan: { has_rbac: true } });
+        const { account, env, user } = await seeders.seedAccountEnvAndUser({ plan: { has_rbac: true, has_audit_trail_access: true } });
         // Create a production environment
         const prodEnv = await seeders.createEnvironmentSeed(account.id, 'prod');
         await db.knex.from<DBEnvironment>('_nango_environments').where({ id: prodEnv.id }).update({ is_production: true });
@@ -35,6 +37,29 @@ describe('authz integration', () => {
         const user = await seeders.seedUser(accountId);
         await userService.update({ id: user.id, role });
         return { ...user, role };
+    }
+
+    async function seedTargetFlow() {
+        const target = await seeders.seedAccountEnvAndUser();
+        const targetIntegration = await seeders.createConfigSeed(target.env, 'target-github', 'github');
+        const targetConnection = await seeders.createConnectionSeed({ env: target.env, provider: 'target-github' });
+        const { syncConfig, sync } = await seeders.createSyncSeeds({
+            connectionId: targetConnection.id,
+            environment_id: target.env.id,
+            nango_config_id: targetIntegration.id!,
+            sync_name: 'issues'
+        });
+        (
+            await errorNotificationService.sync.create({
+                type: 'sync',
+                action: 'run',
+                connection_id: targetConnection.id,
+                log_id: 'target-log',
+                active: true,
+                sync_id: sync.id
+            })
+        ).unwrap();
+        return { target, syncConfig, sync };
     }
 
     // ── FLAG_AUTH_ROLES_ENABLED=false bypasses all enforcement ──
@@ -76,6 +101,29 @@ describe('authz integration', () => {
 
     // ── Administrator — always allowed ──────────────────────
     describe('administrator', () => {
+        it('should never get credentials from the integrations list', async () => {
+            const { user, devEnv } = await seedAccountWithProdEnv();
+            await seeders.createConfigSeed(devEnv, 'github-admin-list', 'github', {
+                oauth_client_id: 'admin-id',
+                oauth_client_secret: 'admin-secret',
+                oauth_scopes: 'repo'
+            });
+            const session = await authenticateUser(api, user);
+
+            const res = await api.fetch('/api/v1/integrations', {
+                // @ts-expect-error authz test — GET not in endpoint type
+                method: 'GET',
+                query: { env: 'dev' },
+                session
+            });
+
+            expect(res.res.status).toBe(200);
+            const integration = (res.json as any).data.find((i: { unique_key: string }) => i.unique_key === 'github-admin-list');
+            expect(integration.oauth_client_id).toBe('');
+            expect(integration.oauth_client_secret).toBe('');
+            expect(integration.oauth_scopes).toBe('repo');
+        });
+
         it('should allow GET audit-trail', async () => {
             const { user } = await seedAccountWithProdEnv();
             const session = await authenticateUser(api, user);
@@ -517,10 +565,9 @@ describe('authz integration', () => {
             const devUser = await createUserWithRole(account.id, 'development_full_access');
             const session = await authenticateUser(api, devUser);
 
-            // @ts-expect-error authz test — /sync not in endpoint types
             const res = await api.fetch('/api/v1/sync', {
                 method: 'GET',
-                query: { env: 'prod' },
+                query: { env: 'prod', connection_id: 'conn', provider_config_key: 'github' },
                 session
             });
 
@@ -536,22 +583,6 @@ describe('authz integration', () => {
                 method: 'GET',
                 query: { env: 'prod' },
                 params: { providerConfigKey: 'some-key' },
-                session
-            });
-
-            expect(res.res.status).toBe(403);
-        });
-
-        it('should deny GET prod flow by name', async () => {
-            const { account } = await seedAccountWithProdEnv();
-            const devUser = await createUserWithRole(account.id, 'development_full_access');
-            const session = await authenticateUser(api, devUser);
-
-            // @ts-expect-error authz test — /flow/:flowName not in endpoint types
-            const res = await api.fetch('/api/v1/flow/:flowName', {
-                method: 'GET',
-                query: { env: 'prod', provider_config_key: 'some-key' },
-                params: { flowName: 'some-flow' },
                 session
             });
 
@@ -694,6 +725,48 @@ describe('authz integration', () => {
             });
 
             expect(res.res.status).not.toBe(403);
+        });
+    });
+
+    describe('cross-tenant flow ids', () => {
+        it('should not disable or clear notifications for a flow owned by another account', async () => {
+            const { syncConfig, sync } = await seedTargetFlow();
+
+            const attacker = await seeders.seedAccountEnvAndUser();
+            await seeders.createConfigSeed(attacker.env, 'attacker-github', 'github');
+            const session = await authenticateUser(api, attacker.user);
+
+            const res = await api.fetch(`/api/v1/flows/${syncConfig.id}/disable` as '/api/v1/flows/:id/disable', {
+                method: 'PATCH',
+                params: { id: syncConfig.id },
+                query: { env: 'dev' },
+                body: { provider: 'github', providerConfigKey: 'attacker-github', scriptName: 'issues', type: 'sync' },
+                session
+            });
+
+            expect(res.res.status).toBe(400);
+            expect(res.json).toStrictEqual({ error: { code: 'unknown_sync_config' } });
+
+            const activeLogs = await db.knex.from('_nango_active_logs').where({ sync_id: sync.id, active: true });
+            expect(activeLogs).toHaveLength(1);
+
+            const targetConfig = await db.knex
+                .select<Pick<DBSyncConfig, 'enabled'>>('enabled')
+                .from('_nango_sync_configs')
+                .where({ id: syncConfig.id })
+                .first();
+            expect(targetConfig?.enabled).toBe(true);
+        });
+
+        it('should only clear notifications in the given environment', async () => {
+            const { target, syncConfig, sync } = await seedTargetFlow();
+            const other = await seeders.seedAccountEnvAndUser();
+
+            await errorNotificationService.sync.clearBySyncConfig({ sync_config_id: syncConfig.id, environment_id: other.env.id });
+            expect(await db.knex.from('_nango_active_logs').where({ sync_id: sync.id, active: true })).toHaveLength(1);
+
+            await errorNotificationService.sync.clearBySyncConfig({ sync_config_id: syncConfig.id, environment_id: target.env.id });
+            expect(await db.knex.from('_nango_active_logs').where({ sync_id: sync.id, active: true })).toHaveLength(0);
         });
     });
 });

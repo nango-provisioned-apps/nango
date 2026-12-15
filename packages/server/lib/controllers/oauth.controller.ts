@@ -1,7 +1,13 @@
 import * as crypto from 'node:crypto';
 
-import { exchangeAuthorization, registerClient, startAuthorization } from '@modelcontextprotocol/sdk/client/auth.js';
-import { OAuthClientInformationSchema, OAuthMetadataSchema } from '@modelcontextprotocol/sdk/shared/auth.js';
+import {
+    exchangeAuthorization,
+    IssuerMismatchError,
+    registerClient,
+    startAuthorization,
+    validateAuthorizationResponseIssuer
+} from '@modelcontextprotocol/client';
+import { OAuthClientInformationSchema, OAuthMetadataSchema } from '@modelcontextprotocol/core';
 import simpleOauth2 from 'simple-oauth2';
 import * as uuid from 'uuid';
 
@@ -10,13 +16,16 @@ import { getFlags } from '@nangohq/feature-flags';
 import { defaultOperationExpiration, endUserToMeta, logContextGetter } from '@nangohq/logs';
 import {
     accountService,
+    assertOAuthUrlAllowed,
     assertSafeOAuthUrl,
     configService,
+    ConnectionCreationCappedError,
     connectionService,
     environmentService,
     errorManager,
     ErrorSourceEnum,
     extractValueByPath,
+    findDisallowedProviderMetadata,
     genericMcpClient,
     getConnectionConfig,
     getConnectionMetadata,
@@ -29,12 +38,14 @@ import {
     makeUrl,
     oauth2Client,
     providerClientManager,
-    syncEndUserToConnection
+    syncEndUserToConnection,
+    validateCallerConnectionConfig
 } from '@nangohq/shared';
-import { errorToObject, metrics, stringifyError } from '@nangohq/utils';
+import { basePublicUrl, errorToObject, metrics, stringifyError } from '@nangohq/utils';
 
 import { OAuth1Client } from '../clients/oauth1.client.js';
 import publisher from '../clients/publisher.client.js';
+import { noteConnectionUpsert, oauthAuthType, recordConnectionCreated } from '../hooks/auditConnection.js';
 import { handleValidateConnectionFailure, validateConnection } from '../hooks/connection/on/validate-connection.js';
 import {
     connectionCreated as connectionCreatedHook,
@@ -47,9 +58,11 @@ import { requireEnvironment } from '../utils/asyncWrapper.js';
 import { errorRestrictConnectionId, isIntegrationAllowed, resolveOutboundWebhookUrlOverride } from '../utils/auth.js';
 import { hmacCheck } from '../utils/hmac.js';
 import { authHtml } from '../utils/html.js';
+import { normalizeHeaderTag, SEC_FETCH_DEST_VALUES, SEC_FETCH_MODE_VALUES, SEC_FETCH_SITE_VALUES } from '../utils/secFetch.js';
 import {
     getAdditionalAuthorizationParams,
     getConnectionMetadataFromCallbackRequest,
+    mergeIntegrationConfigIntoConnectionConfig,
     missesInterpolationParam,
     missesInterpolationParamInObject
 } from '../utils/utils.js';
@@ -57,15 +70,17 @@ import * as WSErrBuilder from '../utils/web-socket-error.js';
 
 import type { ConnectSessionAndEndUser } from '../services/connectSession.service.js';
 import type { RequestLocals } from '../utils/express.js';
-import type { OAuthClientInformation, OAuthClientMetadata, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
+import type { OAuthClientInformation, OAuthClientMetadata, OAuthTokens } from '@modelcontextprotocol/client';
 import type { LogContext } from '@nangohq/logs';
 import type { Config, Config as ProviderConfig } from '@nangohq/shared';
 import type {
+    AuthOperationType,
     ConnectionConfig,
     ConnectionUpsertResponse,
     DBEnvironment,
     DBTeam,
     InstallPluginCredentials,
+    InternalEndUser,
     OAuth1RequestTokenResult,
     OAuth2Credentials,
     OAuthSession,
@@ -79,19 +94,11 @@ import type {
 } from '@nangohq/types';
 import type { NextFunction, Request, Response } from 'express';
 
-// Sec-Fetch-* are forbidden headers for browsers (they set them, JS can't), but a non-browser caller can
-// send arbitrary values. Validate against the spec-defined sets before tagging so untrusted input can't blow
-// up metric cardinality, while still preserving the values we actually discriminate on (navigate/cors/...).
-const SEC_FETCH_MODE_VALUES = new Set(['navigate', 'cors', 'no-cors', 'same-origin', 'websocket']);
-const SEC_FETCH_DEST_VALUES = new Set(['document', 'empty', 'iframe', 'frame', 'nested-document']);
-const SEC_FETCH_SITE_VALUES = new Set(['cross-site', 'same-origin', 'same-site', 'none']);
-
-function normalizeHeaderTag(value: string | undefined, allowed: Set<string>): string {
-    if (!value) {
-        return 'absent';
+class MalformedAuthorizationResponseIssuerError extends Error {
+    constructor() {
+        super('The OAuth authorization response issuer could not be verified.');
+        this.name = 'MalformedAuthorizationResponseIssuerError';
     }
-    const normalized = value.toLowerCase();
-    return allowed.has(normalized) ? normalized : 'other';
 }
 
 class OAuthController {
@@ -130,7 +137,7 @@ class OAuthController {
                       );
 
             const callbackUrl = await environmentService.getOauthCallbackUrl(environmentId);
-            const connectionConfig = req.query['params'] != null ? getConnectionConfig(req.query['params']) : {};
+            let connectionConfig = req.query['params'] != null ? getConnectionConfig(req.query['params']) : {};
             let authorizationParams = req.query['authorization_params'] != null ? getAdditionalAuthorizationParams(req.query['authorization_params']) : {};
             const overrideCredentials = req.query['credentials'] != null ? getAdditionalAuthorizationParams(req.query['credentials']) : {};
 
@@ -194,6 +201,21 @@ class OAuthController {
                 return;
             }
 
+            // Caller params can reach the OAuth2 authorization and token URL hosts, where the client secret is sent.
+            // Hold those fields to the provider's schema.
+            if (provider.auth_mode === 'OAUTH2') {
+                const callerConfig = validateCallerConnectionConfig(provider, config, connectionConfig);
+                if (callerConfig.errors.length > 0) {
+                    const error = WSErrBuilder.InvalidConnectionConfigValues(callerConfig.errors);
+                    void logCtx.error(error.message, { errors: callerConfig.errors });
+                    await logCtx.failed();
+
+                    await publisher.notifyErr(res, wsClientId, providerConfigKey, connectionId, error);
+                    return;
+                }
+                connectionConfig = callerConfig.connectionConfig;
+            }
+
             if (isConnectSession) {
                 // Session token always win
                 const defaults = connectSession.integrationsConfigDefaults?.[config.unique_key];
@@ -218,6 +240,8 @@ class OAuthController {
                     Object.assign(connectionConfig, defaults.connectionConfig);
                 }
             }
+
+            mergeIntegrationConfigIntoConnectionConfig(provider, config.custom, connectionConfig);
 
             const session: OAuthSession = {
                 providerConfigKey: providerConfigKey,
@@ -289,7 +313,8 @@ class OAuthController {
                 provider.auth_mode !== 'APP' &&
                 provider.auth_mode !== 'MCP_OAUTH2_GENERIC' &&
                 provider.auth_mode !== 'INSTALL_PLUGIN' &&
-                (config.oauth_client_id == null || config.oauth_client_secret == null)
+                (config.oauth_client_id == null ||
+                    (config.oauth_client_secret == null && !(provider.auth_mode === 'OAUTH2' && provider.token_request_auth_method === 'none')))
             ) {
                 const error = WSErrBuilder.InvalidProviderConfig(providerConfigKey);
                 void logCtx.error(error.message);
@@ -549,6 +574,7 @@ class OAuthController {
                 connection: updatedConnection.connection,
                 config,
                 account,
+                environment,
                 logCtx
             });
 
@@ -586,6 +612,15 @@ class OAuthController {
             await logCtx.enrichOperation({ connectionId: updatedConnection.connection.id, connectionName: updatedConnection.connection.connection_id });
             void logCtx.info('OAuth2 client credentials creation was successful');
             await logCtx.success();
+            noteConnectionUpsert(req, {
+                operation: updatedConnection.operation,
+                connectionId: updatedConnection.connection.connection_id,
+                providerConfigKey: updatedConnection.connection.provider_config_key,
+                account: { id: account.id, uuid: account.uuid },
+                environment: { uuid: environment.uuid, name: environment.name },
+                endUser: res.locals.endUser
+            });
+
             void connectionCreatedHook(
                 {
                     connection: updatedConnection.connection,
@@ -600,7 +635,12 @@ class OAuthController {
                 logContextGetter
             );
 
-            metrics.increment(metrics.Types.AUTH_SUCCESS, 1, { auth_mode: provider.auth_mode, provider: config.provider });
+            metrics.increment(metrics.Types.AUTH_SUCCESS, 1, {
+                auth_mode: provider.auth_mode,
+                provider: config.provider,
+                providerConfigKey: config.unique_key,
+                environmentId: environment.id
+            });
 
             res.status(200).send({ providerConfigKey: providerConfigKey, connectionId: connectionId });
         } catch (err) {
@@ -635,8 +675,16 @@ class OAuthController {
                 }
             });
 
-            metrics.increment(metrics.Types.AUTH_FAILURE, 1, { auth_mode: 'OAUTH2_CC', ...(config ? { provider: config.provider } : {}) });
+            metrics.increment(metrics.Types.AUTH_FAILURE, 1, {
+                auth_mode: 'OAUTH2_CC',
+                ...(config ? { provider: config.provider, providerConfigKey: config.unique_key } : {}),
+                environmentId: environment.id
+            });
 
+            if (err instanceof ConnectionCreationCappedError) {
+                res.status(err.status).send({ error: { code: 'resource_capped', message: err.message } });
+                return;
+            }
             next(err);
         }
     }
@@ -1026,6 +1074,7 @@ class OAuthController {
     }
 
     private async mcpGenericRequest({
+        provider,
         config,
         session,
         req,
@@ -1050,7 +1099,7 @@ class OAuthController {
         const connectionId = session.connectionId;
 
         try {
-            const mcpServerUrl = connectionConfig['mcp_server_url'];
+            const mcpServerUrl = provider.mcp_server_url || connectionConfig['mcp_server_url'];
             if (!mcpServerUrl) {
                 const error = WSErrBuilder.InvalidConnectionConfig('mcp_server_url', JSON.stringify(connectionConfig));
                 void logCtx.error(error.message);
@@ -1068,7 +1117,17 @@ class OAuthController {
                 return;
             }
 
-            const { metadata, resourceMetadata, scopes } = discoveryResult;
+            const { metadata, resourceMetadata, scopes: discoveredScopes } = discoveryResult;
+
+            const scopeSeparator = provider.scope_separator || ' ';
+            const scopes =
+                config.oauth_scopes === null || config.oauth_scopes === undefined
+                    ? discoveredScopes?.join(scopeSeparator)
+                    : config.oauth_scopes
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                          .join(scopeSeparator);
 
             const clientMetadata: OAuthClientMetadata = {
                 redirect_uris: [callbackUrl],
@@ -1084,13 +1143,19 @@ class OAuthController {
             let clientInformation: OAuthClientInformation;
             const cimdUrl = getGlobalClientMetadataDocumentUrl(environment.uuid, config.unique_key);
             const clientIdMethod = genericMcpClient.chooseMcpClientIdMethod(metadata, cimdUrl);
-            metrics.increment(metrics.Types.MCP_CLIENT_ID_METHOD, 1, { method: clientIdMethod, provider: config.provider });
+            metrics.increment(metrics.Types.MCP_CLIENT_ID_METHOD, 1, {
+                method: clientIdMethod,
+                provider: config.provider,
+                providerConfigKey: config.unique_key,
+                environmentId: environment.id
+            });
             if (clientIdMethod === 'cimd' && cimdUrl) {
                 clientInformation = { client_id: cimdUrl };
             } else if (clientIdMethod === 'dcr') {
                 clientInformation = await registerClient(mcpServerUrl, {
                     metadata,
-                    clientMetadata
+                    clientMetadata,
+                    fetchFn: genericMcpClient.mcpOAuthFetch
                 });
             } else {
                 clientInformation = {
@@ -1203,7 +1268,7 @@ class OAuthController {
         const action = req.query['setup_action'] as string;
 
         if (!state && installation_id && action) {
-            res.redirect(req.get('referer') || req.get('Referer') || req.headers.referer || 'https://github.com');
+            res.redirect(basePublicUrl);
             return;
         }
         if (state == null) {
@@ -1233,6 +1298,7 @@ class OAuthController {
         }
 
         let logCtx: LogContext | undefined;
+        let connectionCreationContext: { environment: DBEnvironment; account: DBTeam; config: ProviderConfig } | undefined;
 
         const channel = session.webSocketClientId;
         const providerConfigKey = session.providerConfigKey;
@@ -1247,6 +1313,13 @@ class OAuthController {
             }
 
             const { environment, account } = accountRes;
+            (res.locals as Partial<RequestLocals>).oauthAttempt = {
+                account,
+                environment,
+                providerConfigKey,
+                authMode: session.authMode,
+                isConnectSession: Boolean(session.connectSessionId)
+            } satisfies RequestLocals['oauthAttempt'];
 
             logCtx = logContextGetter.get({ id: session.activityLogId, accountId: account.id });
 
@@ -1262,6 +1335,7 @@ class OAuthController {
             }
 
             const config = (await configService.getProviderConfig(session.providerConfigKey, session.environmentId))!;
+            connectionCreationContext = { environment, account, config };
             await logCtx.enrichOperation({ integrationId: config.id!, integrationName: config.unique_key, providerName: config.provider });
 
             const usesStateCookie =
@@ -1278,7 +1352,11 @@ class OAuthController {
                     });
                 } else {
                     // Flag off (default) => keep current behaviour (measure only); on => reject below.
-                    const enforced = await getFlags().isOAuthStateCookieEnforced(account.uuid);
+                    // Connect session browser binding implies it: without it, a bound browser could start the flow and
+                    // hand the provider approval URL to someone else.
+                    const enforced =
+                        (await getFlags().isOAuthStateCookieEnforced(account.uuid)) ||
+                        (Boolean(session.connectSessionId) && (await getFlags().isConnectSessionBrowserBindingEnabled(account.uuid)));
                     // How the callback reached us: `navigate`/`document` = a real top-level browser redirect (so a
                     // missing cookie points to an iframe/3p-cookie/expiry issue), `cors`/`empty` = a fetch/XHR
                     // forward, and absent = a non-browser server-side call. The rest corroborate that classification.
@@ -1329,6 +1407,33 @@ class OAuthController {
             await publisher.notifyErr(res, channel, providerConfigKey, connectionId, error);
             return;
         } catch (err) {
+            if (err instanceof ConnectionCreationCappedError) {
+                void logCtx?.error(err.message);
+                await logCtx?.failed();
+                if (connectionCreationContext) {
+                    void connectionCreationFailedHook(
+                        {
+                            connection: {
+                                connection_id: connectionId,
+                                provider_config_key: providerConfigKey,
+                                webhook_url_override: session.webhookUrlOverride
+                            },
+                            environment: connectionCreationContext.environment,
+                            account: connectionCreationContext.account,
+                            auth_mode: session.authMode,
+                            error: {
+                                type: 'resource_capped',
+                                description: err.message
+                            },
+                            operation: 'unknown'
+                        },
+                        connectionCreationContext.account,
+                        connectionCreationContext.config
+                    );
+                }
+                return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.ResourceCapped(err.message));
+            }
+
             const prettyError = stringifyError(err, { pretty: true });
 
             errorManager.report(err, { source: ErrorSourceEnum.PLATFORM, operation: LogActionEnum.AUTH, environmentId: session.environmentId });
@@ -1336,7 +1441,12 @@ class OAuthController {
             void logCtx?.error('Unknown error', { error: err, url: req.originalUrl });
             await logCtx?.failed();
 
-            metrics.increment(metrics.Types.AUTH_FAILURE, 1, { auth_mode: 'OAUTH2', provider: session.provider });
+            metrics.increment(metrics.Types.AUTH_FAILURE, 1, {
+                auth_mode: 'OAUTH2',
+                provider: session.provider,
+                providerConfigKey,
+                environmentId: session.environmentId
+            });
 
             return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.UnknownError(prettyError));
         }
@@ -1397,6 +1507,16 @@ class OAuthController {
         const tags = connectSession?.connectSession.tags;
 
         const connCreatedHook = (upsertResult: ConnectionUpsertResponse) => {
+            noteConnectionUpsert(res.req, {
+                operation: upsertResult.operation,
+                connectionId: upsertResult.connection.connection_id,
+                providerConfigKey: upsertResult.connection.provider_config_key,
+                account: { id: account.id, uuid: account.uuid },
+                environment: { uuid: environment.uuid, name: environment.name },
+                endUser: connectSession?.connectSession.endUser ?? undefined,
+                authType: oauthAuthType(session)
+            });
+
             void connectionCreatedHook(
                 {
                     connection: upsertResult.connection,
@@ -1566,7 +1686,7 @@ class OAuthController {
         if (session.authMode === 'CUSTOM' && req.query['setup_action'] === 'update' && installationId) {
             // this means the update request was performed from the provider itself
             if (!req.query['state']) {
-                res.redirect(req.get('referer') || req.get('Referer') || req.headers.referer || 'https://github.com');
+                res.redirect(basePublicUrl);
 
                 return;
             }
@@ -1672,6 +1792,24 @@ class OAuthController {
         callbackMetadata?: Record<string, string>,
         webhookMetadata?: Record<string, string>
     ) {
+        // Entered twice: from the OAuth callback, which has a response and so a route middleware to record
+        // the event, and from a provider webhook (a Sentry install), which has neither.
+        const auditRequest = res?.req;
+        const markUpsert = (upserted: ConnectionUpsertResponse, endUser: InternalEndUser | undefined) => {
+            const upsert = {
+                operation: upserted.operation as unknown as AuthOperationType,
+                connectionId: upserted.connection.connection_id,
+                providerConfigKey: upserted.connection.provider_config_key,
+                account: { id: account.id, uuid: account.uuid },
+                environment: { uuid: environment.uuid, name: environment.name },
+                endUser
+            };
+            if (auditRequest) {
+                noteConnectionUpsert(auditRequest, { ...upsert, authType: oauthAuthType(session) });
+                return;
+            }
+            void recordConnectionCreated({ ...upsert, auditAttribution: { kind: 'no-attribution', reason: 'provider webhook' } });
+        };
         const providerConfigKey = session.providerConfigKey;
         const connectionId = session.connectionId;
         const channel = session.webSocketClientId;
@@ -1681,6 +1819,19 @@ class OAuthController {
             ...webhookMetadata,
             ...session.connectionConfig
         };
+
+        // Callback query params are attacker-controlled; a URL among them must point at the provider.
+        const disallowedCallbackMetadata = findDisallowedProviderMetadata(provider, config, { ...callbackMetadata, ...webhookMetadata }, { connectionId });
+        if (disallowedCallbackMetadata.length > 0) {
+            const error = WSErrBuilder.ProviderHostNotAllowed(disallowedCallbackMetadata);
+            void logCtx.error(error.message);
+            await logCtx.failed();
+
+            if (res) {
+                await publisher.notifyErr(res, channel, providerConfigKey, connectionId, error);
+            }
+            return;
+        }
 
         const simpleOAuthClient = new simpleOauth2.AuthorizationCode(oauth2Client.getSimpleOAuth2ClientConfig(config, provider, connectionConfig));
         let additionalTokenParams: Record<string, string | undefined> = {};
@@ -1718,6 +1869,7 @@ class OAuthController {
 
             const tokenUrl = typeof provider.token_url === 'string' ? provider.token_url : (provider.token_url?.['OAUTH2'] as string);
             const interpolatedTokenUrl = makeUrl(tokenUrl, connectionConfig, provider.token_url_skip_encode);
+            assertOAuthUrlAllowed(provider, config, interpolatedTokenUrl, { connectionId });
             await assertSafeOAuthUrl(interpolatedTokenUrl.href);
             if (providerClientManager.shouldUseProviderClient(session.provider)) {
                 rawCredentials = await providerClientManager.getToken(
@@ -1747,6 +1899,17 @@ class OAuthController {
             void logCtx.info('Token response received', { provider: session.provider, providerConfigKey, connectionId });
 
             const tokenMetadata = getConnectionMetadata(rawCredentials, provider, 'token_response_metadata');
+            const disallowedTokenMetadata = findDisallowedProviderMetadata(provider, config, tokenMetadata, { connectionId });
+            if (disallowedTokenMetadata.length > 0) {
+                const error = WSErrBuilder.ProviderHostNotAllowed(disallowedTokenMetadata);
+                void logCtx.error(error.message);
+                await logCtx.failed();
+
+                if (res) {
+                    await publisher.notifyErr(res, channel, providerConfigKey, connectionId, error);
+                }
+                return;
+            }
 
             let parsedRawCredentials: OAuth2Credentials;
 
@@ -1904,6 +2067,7 @@ class OAuthController {
                 connection: updatedConnection.connection,
                 config,
                 account,
+                environment,
                 logCtx
             });
 
@@ -1953,6 +2117,7 @@ class OAuthController {
             // don't initiate a sync if custom because this is the first step of the oauth flow
             const initiateSync = provider.auth_mode === 'CUSTOM' ? false : true;
             const runPostConnectionScript = true;
+            markUpsert(updatedConnection, connectSession?.connectSession.endUser ?? undefined);
             void connectionCreatedHook(
                 {
                     connection: updatedConnection.connection,
@@ -1970,14 +2135,15 @@ class OAuthController {
 
             if (provider.auth_mode === 'CUSTOM' && installationId) {
                 pending = false;
-                const connCreatedHook = (res: ConnectionUpsertResponse) => {
+                const connCreatedHook = (upserted: ConnectionUpsertResponse) => {
+                    markUpsert(upserted, connectSession?.connectSession.endUser ?? undefined);
                     void connectionCreatedHook(
                         {
-                            connection: res.connection,
+                            connection: upserted.connection,
                             environment,
                             account,
                             auth_mode: provider.auth_mode,
-                            operation: res.operation,
+                            operation: upserted.operation,
                             endUser: connectSession?.connectSession.endUser ?? undefined
                         },
                         account,
@@ -2021,7 +2187,12 @@ class OAuthController {
 
             await logCtx.success();
 
-            metrics.increment(metrics.Types.AUTH_SUCCESS, 1, { auth_mode: provider.auth_mode, provider: config.provider });
+            metrics.increment(metrics.Types.AUTH_SUCCESS, 1, {
+                auth_mode: provider.auth_mode,
+                provider: config.provider,
+                providerConfigKey: config.unique_key,
+                environmentId: environment.id
+            });
 
             if (res) {
                 await publisher.notifySuccess({
@@ -2034,6 +2205,30 @@ class OAuthController {
             }
             return;
         } catch (err) {
+            if (err instanceof ConnectionCreationCappedError) {
+                void logCtx.error(err.message);
+                await logCtx.failed();
+                void connectionCreationFailedHook(
+                    {
+                        connection: { connection_id: connectionId, provider_config_key: providerConfigKey, webhook_url_override: session.webhookUrlOverride },
+                        environment,
+                        account,
+                        auth_mode: provider.auth_mode,
+                        error: {
+                            type: 'resource_capped',
+                            description: err.message
+                        },
+                        operation: 'unknown'
+                    },
+                    account,
+                    config
+                );
+                if (res) {
+                    return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.ResourceCapped(err.message));
+                }
+                throw err;
+            }
+
             const prettyError = stringifyError(err, { pretty: true });
             errorManager.report(err, {
                 source: ErrorSourceEnum.PLATFORM,
@@ -2064,7 +2259,12 @@ class OAuthController {
                 config
             );
 
-            metrics.increment(metrics.Types.AUTH_FAILURE, 1, { auth_mode: 'OAUTH2', provider: config.provider });
+            metrics.increment(metrics.Types.AUTH_FAILURE, 1, {
+                auth_mode: 'OAUTH2',
+                provider: config.provider,
+                providerConfigKey: config.unique_key,
+                environmentId: environment.id
+            });
 
             if (res) {
                 return publisher.notifyErr(res, channel, providerConfigKey, connectionId, {
@@ -2130,6 +2330,7 @@ class OAuthController {
             connection: updatedConnection.connection,
             config,
             account,
+            environment,
             logCtx
         });
 
@@ -2182,6 +2383,16 @@ class OAuthController {
         });
 
         await logCtx.enrichOperation({ connectionId: updatedConnection.connection.id, connectionName: updatedConnection.connection.connection_id });
+        noteConnectionUpsert(req, {
+            operation: updatedConnection.operation,
+            connectionId: updatedConnection.connection.connection_id,
+            providerConfigKey: updatedConnection.connection.provider_config_key,
+            account: { id: account.id, uuid: account.uuid },
+            environment: { uuid: environment.uuid, name: environment.name },
+            endUser: connectSession?.connectSession.endUser ?? undefined,
+            authType: oauthAuthType(session)
+        });
+
         void connectionCreatedHook(
             {
                 connection: updatedConnection.connection,
@@ -2306,6 +2517,7 @@ class OAuthController {
                     connection: updatedConnection.connection,
                     config,
                     account,
+                    environment,
                     logCtx
                 });
 
@@ -2348,6 +2560,16 @@ class OAuthController {
                 });
                 const initiateSync = true;
                 const runPostConnectionScript = true;
+                noteConnectionUpsert(req, {
+                    operation: updatedConnection.operation,
+                    connectionId: updatedConnection.connection.connection_id,
+                    providerConfigKey: updatedConnection.connection.provider_config_key,
+                    account: { id: account.id, uuid: account.uuid },
+                    environment: { uuid: environment.uuid, name: environment.name },
+                    endUser: connectSession?.connectSession.endUser ?? undefined,
+                    authType: oauthAuthType(session)
+                });
+
                 void connectionCreatedHook(
                     {
                         connection: updatedConnection.connection,
@@ -2364,7 +2586,12 @@ class OAuthController {
                 );
                 await logCtx.success();
 
-                metrics.increment(metrics.Types.AUTH_SUCCESS, 1, { auth_mode: provider.auth_mode, provider: config.provider });
+                metrics.increment(metrics.Types.AUTH_SUCCESS, 1, {
+                    auth_mode: provider.auth_mode,
+                    provider: config.provider,
+                    providerConfigKey: config.unique_key,
+                    environmentId: environment.id
+                });
 
                 return publisher.notifySuccess({
                     res,
@@ -2374,6 +2601,31 @@ class OAuthController {
                 });
             })
             .catch(async (err: unknown) => {
+                if (err instanceof ConnectionCreationCappedError) {
+                    void logCtx.error(err.message);
+                    await logCtx.failed();
+                    void connectionCreationFailedHook(
+                        {
+                            connection: {
+                                connection_id: connectionId,
+                                provider_config_key: providerConfigKey,
+                                webhook_url_override: session.webhookUrlOverride
+                            },
+                            environment,
+                            account,
+                            auth_mode: provider.auth_mode,
+                            error: {
+                                type: 'resource_capped',
+                                description: err.message
+                            },
+                            operation: 'unknown'
+                        },
+                        account,
+                        config
+                    );
+                    return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.ResourceCapped(err.message));
+                }
+
                 errorManager.report(err, {
                     source: ErrorSourceEnum.PLATFORM,
                     operation: LogActionEnum.AUTH,
@@ -2405,7 +2657,12 @@ class OAuthController {
                     account,
                     config
                 );
-                metrics.increment(metrics.Types.AUTH_FAILURE, 1, { auth_mode: 'OAUTH1', provider: config.provider });
+                metrics.increment(metrics.Types.AUTH_FAILURE, 1, {
+                    auth_mode: 'OAUTH1',
+                    provider: config.provider,
+                    providerConfigKey: config.unique_key,
+                    environmentId: environment.id
+                });
 
                 return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.UnknownError(prettyError));
             });
@@ -2426,14 +2683,6 @@ class OAuthController {
         const connectionId = session.connectionId;
         const channel = session.webSocketClientId;
 
-        if (!authorizationCode) {
-            const providerContext = WSErrBuilder.getProviderErrorContextFromQuery(req.query as Record<string, unknown>);
-            const error = WSErrBuilder.InvalidCallbackOAuth2(providerContext);
-            void logCtx.error(error.message);
-            await logCtx.failed();
-            return publisher.notifyErr(res, channel, providerConfigKey, connectionId, error);
-        }
-
         const metadataStr = session.connectionConfig['oauth_metadata'];
         const clientInfoStr = session.connectionConfig['oauth_client_info'];
         const resourceUrl = session.connectionConfig['oauth_resource_url'];
@@ -2449,6 +2698,28 @@ class OAuthController {
 
         try {
             const metadata = OAuthMetadataSchema.parse(JSON.parse(metadataStr));
+            const authorizationResponseIssuer = req.query['iss'];
+            if (authorizationResponseIssuer !== undefined && typeof authorizationResponseIssuer !== 'string') {
+                throw new MalformedAuthorizationResponseIssuerError();
+            }
+
+            if (!authorizationCode) {
+                // exchangeAuthorization() validates iss when exchanging a code, but error callbacks
+                // never reach it. Validate here before displaying attacker-controlled error fields.
+                // https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/upgrade-to-v2.md#authorization-server-mix-up-defense-rfc-9207--rfc-8414-33--action-required
+                validateAuthorizationResponseIssuer({
+                    iss: authorizationResponseIssuer,
+                    expectedIssuer: metadata.issuer,
+                    issParameterSupported: metadata.authorization_response_iss_parameter_supported === true
+                });
+
+                const providerContext = WSErrBuilder.getProviderErrorContextFromQuery(req.query as Record<string, unknown>);
+                const error = WSErrBuilder.InvalidCallbackOAuth2(providerContext);
+                void logCtx.error(error.message);
+                await logCtx.failed();
+                return publisher.notifyErr(res, channel, providerConfigKey, connectionId, error);
+            }
+
             const clientInformation = OAuthClientInformationSchema.parse(JSON.parse(clientInfoStr));
             const resource = resourceUrl ? new URL(resourceUrl) : undefined;
 
@@ -2460,7 +2731,9 @@ class OAuthController {
                 authorizationCode,
                 codeVerifier,
                 redirectUri,
-                ...(resource && { resource })
+                ...(resource && { resource }),
+                ...(authorizationResponseIssuer !== undefined ? { iss: authorizationResponseIssuer } : {}),
+                fetchFn: genericMcpClient.mcpOAuthFetch
             });
 
             const parsedRawCredentials: OAuth2Credentials = {
@@ -2516,6 +2789,16 @@ class OAuthController {
             }
 
             if (updatedConnection) {
+                noteConnectionUpsert(req, {
+                    operation: updatedConnection.operation,
+                    connectionId: updatedConnection.connection.connection_id,
+                    providerConfigKey: updatedConnection.connection.provider_config_key,
+                    account: { id: account.id, uuid: account.uuid },
+                    environment: { uuid: environment.uuid, name: environment.name },
+                    endUser: connectSession?.connectSession.endUser ?? undefined,
+                    authType: oauthAuthType(session)
+                });
+
                 void connectionCreatedHook(
                     {
                         connection: updatedConnection.connection,
@@ -2535,7 +2818,9 @@ class OAuthController {
 
             metrics.increment(metrics.Types.AUTH_SUCCESS, 1, {
                 auth_mode: 'MCP_OAUTH2_GENERIC',
-                provider: config.provider
+                provider: config.provider,
+                providerConfigKey: config.unique_key,
+                environmentId: environment.id
             });
 
             await publisher.notifySuccess({
@@ -2545,7 +2830,31 @@ class OAuthController {
                 connectionId
             });
         } catch (err) {
+            if (err instanceof ConnectionCreationCappedError) {
+                void logCtx.error(err.message);
+                await logCtx.failed();
+                void connectionCreationFailedHook(
+                    {
+                        connection: { connection_id: connectionId, provider_config_key: providerConfigKey, webhook_url_override: session.webhookUrlOverride },
+                        environment,
+                        account,
+                        auth_mode: provider.auth_mode,
+                        error: {
+                            type: 'resource_capped',
+                            description: err.message
+                        },
+                        operation: 'unknown'
+                    },
+                    account,
+                    config
+                );
+                return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.ResourceCapped(err.message));
+            }
+
             const prettyError = stringifyError(err, { pretty: true });
+            const invalidAuthorizationResponseIssuer = err instanceof MalformedAuthorizationResponseIssuerError || IssuerMismatchError.isInstance(err);
+            const publicError = invalidAuthorizationResponseIssuer ? WSErrBuilder.InvalidAuthorizationResponseIssuer() : WSErrBuilder.UnknownError(prettyError);
+            const connectionErrorDescription = invalidAuthorizationResponseIssuer ? 'Invalid OAuth authorization response issuer' : prettyError;
 
             errorManager.report(err, {
                 source: ErrorSourceEnum.PLATFORM,
@@ -2568,7 +2877,7 @@ class OAuthController {
                     auth_mode: provider.auth_mode,
                     error: {
                         type: 'unknown',
-                        description: prettyError
+                        description: connectionErrorDescription
                     },
                     operation: 'unknown'
                 },
@@ -2578,10 +2887,12 @@ class OAuthController {
 
             metrics.increment(metrics.Types.AUTH_FAILURE, 1, {
                 auth_mode: 'MCP_OAUTH2_GENERIC',
-                provider: config.provider
+                provider: config.provider,
+                providerConfigKey: config.unique_key,
+                environmentId: environment.id
             });
 
-            return publisher.notifyErr(res, channel, providerConfigKey, connectionId, WSErrBuilder.UnknownError(prettyError));
+            return publisher.notifyErr(res, channel, providerConfigKey, connectionId, publicError);
         }
     }
 

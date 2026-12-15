@@ -2,10 +2,11 @@ import { Prism } from '@mantine/prism';
 import { Loader, Play } from 'lucide-react';
 import { useState } from 'react';
 
-import { Button } from '@nangohq/design-system';
+import { Button, CopyButton } from '@nangohq/design-system';
 
+import { darkModeSelector, useThemeStore } from '../../lib/theme.js';
 import { cn } from '../../utils/utils.js';
-import { CopyButton } from './CopyButton.js';
+import { getTokenPrismTheme } from './prismTheme';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './Select.js';
 import { Tag } from './Tag.js';
 
@@ -32,6 +33,7 @@ const highlight = {
 };
 
 export const MultiLanguageCodeBlock: React.FC<MultiLanguageCodeBlockProps> = ({ title, snippets, onExecute, ...props }) => {
+    const darkMode = useThemeStore(darkModeSelector);
     const [selectedSnippetIndex, setSelectedSnippetIndex] = useState(0);
     const [isExecuting, setIsExecuting] = useState(false);
 
@@ -50,7 +52,7 @@ export const MultiLanguageCodeBlock: React.FC<MultiLanguageCodeBlockProps> = ({ 
 
     return (
         <div {...props} className={cn('border border-border-muted rounded', props.className)}>
-            <header className="flex justify-between items-center py-1.5 px-3 bg-surface-panel-inset rounded-t">
+            <header className="flex justify-between items-center py-1.5 px-3 bg-surface-code border-b border-border-muted rounded-t">
                 <span className="text-text-muted text-s">{title}</span>
                 <div className="flex gap-2 items-center">
                     {snippets.length > 1 ? (
@@ -90,14 +92,15 @@ export const MultiLanguageCodeBlock: React.FC<MultiLanguageCodeBlockProps> = ({ 
                             )}
                         </Button>
                     )}
-                    <CopyButton text={snippets[selectedSnippetIndex].code} />
+                    <CopyButton value={snippets[selectedSnippetIndex].code} size="sm" />
                 </div>
             </header>
             <div className="overflow-x-auto">
                 <Prism
                     className="w-full min-w-0"
                     language={snippets[selectedSnippetIndex].language}
-                    colorScheme="dark"
+                    colorScheme={darkMode ? 'dark' : 'light'}
+                    getPrismTheme={getTokenPrismTheme}
                     noCopy={true}
                     highlightLines={Object.fromEntries(snippets[selectedSnippetIndex].highlightedLines?.map((line) => [line, highlight]) ?? [])}
                 >

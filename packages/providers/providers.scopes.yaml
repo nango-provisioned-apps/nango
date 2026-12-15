@@ -91,6 +91,15 @@ adobe:
     - workflow_read
     - workflow_write
 
+# source: https://developer.adobe.com/developer-console/docs/guides/authentication/UserAuthentication/ims (scopes the Developer Console assigns to the Adobe Analytics OAuth Web App credential)
+adobe-analytics:
+    - additional_info.job_function
+    - additional_info.projectedProductContext
+    - AdobeID
+    - offline_access
+    - openid
+    - read_organizations
+
 # source: https://adobe-apiplatform.github.io/umapi-documentation/en/UM_Authentication.html
 adobe-umapi:
     - AdobeID
@@ -118,6 +127,9 @@ adp-workforce-now-next-gen: []
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 adyen: []
+
+# source: https://www.aha.io/api/oauth2 (Aha! OAuth2 has no scopes)
+aha: []
 
 # source: https://id.aimfox.com/realms/aimfox-prod/.well-known/openid-configuration (scopes_supported)
 aimfox-oauth:
@@ -389,6 +401,10 @@ asana:
     - webhooks:write
     - workspaces:read
     - workspaces.typeahead:read
+
+# source: https://docs.intraconnects.com/docs/ehr-basics/athena/Auth/tokenep/ + https://www.stitchflow.com/user-management/athenaone/api + https://mirth.support/blog/athenahealth-integration
+athenahealth:
+    - athena/service/Athenanet.MDP.*
 
 # source: https://auth.atlassian.com/.well-known/openid-configuration (scopes_supported) + https://developer.atlassian.com/cloud/jira/platform/scopes-for-connect-and-oauth-2-3LO-apps + https://developer.atlassian.com/cloud/confluence/scopes-for-oauth-2-3LO-and-forge-apps + https://developer.atlassian.com/cloud/jira/service-desk/scopes-for-oauth-2-3LO-and-forge-apps
 atlassian:
@@ -1424,6 +1440,102 @@ azure-blob-storage:
     - openid
     - profile
 
+# source: https://learn.microsoft.com/en-us/azure/devops/integrate/get-started/authentication/oauth#available-scopes
+# source: https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration (scopes_supported)
+# (499b84ac-1321-427f-aa17-267ca6975798 is the Azure DevOps resource ID, the same in every tenant: https://learn.microsoft.com/en-us/azure/devops/integrate/get-started/authentication/entra-oauth)
+azure-devops-oauth:
+    - 499b84ac-1321-427f-aa17-267ca6975798/.default
+    - 499b84ac-1321-427f-aa17-267ca6975798/user_impersonation
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.advsec
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.advsec_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.advsec_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.agentpools
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.agentpools_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.analytics
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.auditlog
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.auditstreams_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.build
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.build_execute
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.code
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.code_full
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.code_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.code_status
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.code_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.connected_server
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.dashboards
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.dashboards_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.entitlements
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.environment_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.extension
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.extension_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.extension.data
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.extension.data_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.gallery
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.gallery_acquire
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.gallery_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.gallery_publish
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.githubconnections
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.githubconnections_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.graph
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.graph_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.hooks
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.hooks_interact
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.hooks_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.identity
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.identity_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.machinegroup_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.memberentitlementmanagement
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.memberentitlementmanagement_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.notification
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.notification_diagnostics
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.notification_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.notification_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.packaging
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.packaging_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.packaging_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.pipelineresources_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.pipelineresources_use
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.profile
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.profile_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.project
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.project_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.project_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.release
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.release_execute
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.release_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.securefiles_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.securefiles_read
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.securefiles_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.security_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.serviceendpoint
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.serviceendpoint_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.serviceendpoint_query
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.settings
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.settings_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.symbols
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.symbols_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.symbols_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.taskgroups_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.taskgroups_read
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.taskgroups_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.test
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.test_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.threads_full
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.tokenadministration
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.tokens
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.variablegroups_manage
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.variablegroups_read
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.variablegroups_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.wiki
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.wiki_write
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.work
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.work_full
+    - 499b84ac-1321-427f-aa17-267ca6975798/vso.work_write
+    - email
+    - offline_access
+    - openid
+    - profile
+
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 bamboohr: []
 
@@ -1561,6 +1673,14 @@ blackbaud:
 # source: https://help.bliro.io/en/articles/10329784-api-access
 bliro:
     - org:calls:read
+
+# source: https://support.bluebeam.com/developer/authentication-guide.html
+bluebeam:
+    - full_prime
+    - full_user
+    - jobs
+    - offline_access
+    - read_prime
 
 # source: https://account.boldsign.com/.well-known/openid-configuration (scopes_supported)
 boldsign:
@@ -2038,6 +2158,14 @@ canva:
 # (Canvas LMS uses dynamic endpoint-based OAuth2 scopes in the format: url:<HTTP Verb>|<Canvas API Endpoint Path>)
 canvas-lms: []
 
+# source: https://support.cch.com/oss/ml/kb/solution/000106244
+cch-axcess:
+    - CCHAxcess_data_writeaccess
+    - CCHAxcess_Profile
+    - IDInfo
+    - offline_access
+    - openid
+
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 certn-partner: []
 
@@ -2268,6 +2396,362 @@ cloudbeds: []
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 cloudentity: []
+
+# source: https://dash.cloudflare.com/.well-known/openid-configuration (scopes_supported) + https://raw.githubusercontent.com/cloudflare/api-schemas/main/openapi.json (x-forge-oauth-scopes)
+cloudflare-oauth:
+    - access-acct.read
+    - access-acct.revoke
+    - access-acct.write
+    - access-app.read
+    - access-app.revoke
+    - access-app.write
+    - access-audit-log.read
+    - access-certificate.read
+    - access-certificate.write
+    - access-custom-page.read
+    - access-custom-page.write
+    - access-group.read
+    - access-group.write
+    - access-idp.read
+    - access-idp.write
+    - access-key.read
+    - access-key.write
+    - access-org.read
+    - access-org.revoke
+    - access-org.write
+    - access-policy-test.read
+    - access-policy-test.write
+    - access-policy.read
+    - access-policy.write
+    - access-saml-certificate.read
+    - access-saml-certificate.write
+    - access-scim-log.read
+    - access-seats.write
+    - access-service-token.read
+    - access-service-token.write
+    - access-ssh-auditing.read
+    - access-ssh-auditing.write
+    - access-tag.read
+    - access-tag.write
+    - access-users.read
+    - access-users.write
+    - access.read
+    - access.revoke
+    - access.write
+    - account-analytics.read
+    - account-api-gateway.read
+    - account-api-gateway.write
+    - account-api-tokens.write
+    - account-custom-asset.read
+    - account-custom-asset.write
+    - account-custom-error-rules.read
+    - account-custom-error-rules.write
+    - account-custom-pages.read
+    - account-custom-pages.write
+    - account-dns-settings.read
+    - account-dns-settings.write
+    - account-firewall-access-rules.read
+    - account-firewall-access-rules.write
+    - account-logs.read
+    - account-logs.write
+    - account-rule-lists.read
+    - account-rule-lists.write
+    - account-rulesets.read
+    - account-rulesets.write
+    - account-security-center-insights.read
+    - account-security-center-insights.write
+    - account-security-center-partner-integrations.read
+    - account-security-center-partner-integrations.write
+    - account-settings.read
+    - account-settings.write
+    - account-ssl-and-certificates.read
+    - account-ssl-and-certificates.write
+    - account-waf.read
+    - account-waf.write
+    - account-waiting-rooms.read
+    - address-maps.read
+    - address-maps.write
+    - agent-memory.write
+    - ai-search.index
+    - ai-search.metadata_read
+    - ai-search.read
+    - ai-search.run
+    - ai-search.write
+    - ai.read
+    - ai.write
+    - aig.metadata_read
+    - aig.read
+    - aig.write
+    - analytics.read
+    - api-gateway.read
+    - api-gateway.write
+    - apps.write
+    - argotunnel.read
+    - argotunnel.write
+    - artifacts.read
+    - artifacts.write
+    - audit-logs.read
+    - bot-management-feedback.read
+    - bot-management-feedback.write
+    - bot-management.read
+    - bot-management.write
+    - browser-rendering.read
+    - browser-rendering.write
+    - cache-settings.read
+    - cache-settings.write
+    - cache.purge
+    - calls.read
+    - calls.write
+    - casb.read
+    - casb.write
+    - cfspeed.read
+    - cfspeed.write
+    - challenge-widgets.read
+    - challenge-widgets.write
+    - cloud-connector.read
+    - cloud-connector.write
+    - cloud-email-security.read
+    - cloud-email-security.write
+    - cloudforce-one.read
+    - cloudforce-one.write
+    - config-settings.read
+    - config-settings.write
+    - connectivity-directory.admin
+    - connectivity-directory.bind
+    - connectivity-directory.read
+    - containers.read
+    - containers.write
+    - custom-errors.read
+    - custom-errors.write
+    - custom-pages.read
+    - custom-pages.write
+    - cws.read
+    - cws.write
+    - d1.metadata_read
+    - d1.read
+    - d1.write
+    - ddos-botnet-feed.read
+    - ddos-botnet-feed.write
+    - ddos-protection.read
+    - ddos-protection.write
+    - dls.read
+    - dls.write
+    - dns-firewall.read
+    - dns-firewall.write
+    - dns-view.read
+    - dns-view.write
+    - dns.read
+    - dns.write
+    - domain-page-shield.read
+    - domain-page.shield
+    - dynamic-redirect.read
+    - dynamic-redirect.write
+    - email-routing-account-rule.read
+    - email-routing-address.read
+    - email-routing-address.write
+    - email-routing-rule.read
+    - email-routing-rule.write
+    - email-security-dmarcreports.read
+    - email-security-dmarcreports.write
+    - email-sending.read
+    - email-sending.write
+    - fbm.admin
+    - fbm.read
+    - fbm.write
+    - firewall-for-ai.read
+    - firewall-for-ai.write
+    - firewall-services.read
+    - firewall-services.write
+    - flagship.evaluate
+    - flagship.read
+    - flagship.write
+    - fraud-detection-pii.read
+    - fraud-detection.read
+    - fraud-detection.write
+    - healthcheck.read
+    - healthcheck.write
+    - http-ddos-managed-ruleset.read
+    - http-ddos-managed-ruleset.write
+    - hyperdrive-planetscale.setup
+    - images.metadata_read
+    - images.read
+    - images.write
+    - intel.read
+    - intel.write
+    - ip-prefix-bgp-on-demand.read
+    - ip-prefix-bgp-on-demand.write
+    - ip-prefix.read
+    - ip-prefix.write
+    - l4-ddos-managed-ruleset.read
+    - l4-ddos-managed-ruleset.write
+    - load-balancers-account.read
+    - load-balancers-account.write
+    - load-balancers.read
+    - load-balancers.write
+    - load-balancing-monitors-and-pools.read
+    - load-balancing-monitors-and-pools.write
+    - logs.read
+    - logs.write
+    - magic-firewall.read
+    - magic-firewall.write
+    - magic-transit.read
+    - magic-transit.write
+    - magic-wan.read
+    - magic-wan.write
+    - managed-headers.read
+    - managed-headers.write
+    - mass-url-redirects.read
+    - mass-url-redirects.write
+    - mcp-portals.read
+    - mcp-portals.write
+    - memberships.read
+    - memberships.write
+    - moq.read
+    - moq.write
+    - notifications.read
+    - notifications.write
+    - observability.read
+    - observability.write
+    - offline
+    - offline_access
+    - openid
+    - origin.read
+    - origin.write
+    - page-rules.read
+    - page-rules.write
+    - page-shield.read
+    - page.read
+    - page.shield
+    - page.write
+    - pages.metadata_read
+    - payments-gateway.read
+    - payments-gateway.write
+    - pcaps-api.read
+    - pcaps-api.write
+    - pipelines.read
+    - pipelines.write
+    - precursor.read
+    - precursor.write
+    - query-cache.read
+    - query-cache.write
+    - queues.metadata_read
+    - queues.read
+    - queues.write
+    - r2-catalog-sql.read
+    - r2-catalog.read
+    - r2-catalog.write
+    - rag.read
+    - rag.run
+    - rag.write
+    - realtime.admin
+    - realtime.read
+    - realtime.write
+    - registrar-domains.admin
+    - registrar-domains.read
+    - registrar-sandbox-domains.admin
+    - registrar-sandbox-domains.read
+    - reports-application-security-report.read
+    - request-tracer.read
+    - resource-library.read
+    - resource-library.write
+    - resource-sharing.read
+    - response-compression.read
+    - response-compression.write
+    - sanitize.read
+    - sanitize.write
+    - scim-provisioning.write
+    - secrets-store.read
+    - secrets-store.write
+    - select-configuration.read
+    - select-configuration.write
+    - snippets.read
+    - snippets.write
+    - ssl-and-certificates.read
+    - ssl-and-certificates.write
+    - stream.metadata_read
+    - stream.read
+    - stream.write
+    - tag.read
+    - tag.write
+    - teams-connector-cloudflared.read
+    - teams-connector-cloudflared.write
+    - teams-connector-warp.read
+    - teams-connector-warp.write
+    - teams-connectors.read
+    - teams-connectors.write
+    - teams-dex.read
+    - teams-dex.write
+    - teams-networks.read
+    - teams-networks.write
+    - teams-pii.read
+    - teams-resilience.read
+    - teams-resilience.write
+    - teams-secure.location
+    - teams.read
+    - teams.report
+    - teams.write
+    - transform-rules.read
+    - transform-rules.write
+    - trust-and-safety.read
+    - trust-and-safety.write
+    - url-scanner.read
+    - url-scanner.write
+    - user-api-tokens.write
+    - user-details.read
+    - user-details.write
+    - vectorize.read
+    - vectorize.write
+    - waiting-rooms.read
+    - waiting-rooms.write
+    - web3-hostnames.read
+    - web3-hostnames.write
+    - workers-ci.read
+    - workers-ci.write
+    - workers-kv-storage.metadata_read
+    - workers-kv-storage.read
+    - workers-kv-storage.write
+    - workers-observability.read
+    - workers-observability.write
+    - workers-r2-bucket-item.read
+    - workers-r2-bucket-item.write
+    - workers-r2.metadata_read
+    - workers-r2.read
+    - workers-r2.write
+    - workers-routes.read
+    - workers-routes.write
+    - workers-scripts.admin
+    - workers-scripts.content_read
+    - workers-scripts.edit
+    - workers-scripts.metadata_read
+    - workers-scripts.read
+    - workers-scripts.write
+    - workers-tail.read
+    - workers_ai.metadata_read
+    - zaraz.edit
+    - zaraz.read
+    - zaraz.write
+    - zone-access.read
+    - zone-access.revoke
+    - zone-access.write
+    - zone-custom-asset.read
+    - zone-custom-asset.write
+    - zone-dns-settings.read
+    - zone-dns-settings.write
+    - zone-observability.read
+    - zone-observability.write
+    - zone-security-center-insights.read
+    - zone-security-center-insights.write
+    - zone-security-center-partner-assets.read
+    - zone-settings.read
+    - zone-settings.write
+    - zone-transform-rules.read
+    - zone-transform-rules.write
+    - zone-versioning.read
+    - zone-versioning.write
+    - zone-waf.read
+    - zone-waf.write
+    - zone.read
+    - zone.write
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 clover: []
@@ -2620,12 +3104,86 @@ coros-sandbox: []
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 coupa-compass: []
 
+# source: https://support.crowdin.com/developer/understanding-scopes/
+crowdin:
+    - '*'
+    - ai
+    - ai.fine-tuning
+    - ai.prompt
+    - ai.provider
+    - ai.proxy
+    - ai.request-log
+    - ai.translate
+    - application
+    - application.consent
+    - application.credits
+    - application.installation
+    - application.proxy
+    - application.storage
+    - application.transaction
+    - client
+    - custom-placeholder
+    - custom-spellchecker
+    - external-qa-check
+    - field
+    - glossary
+    - group
+    - language
+    - manager
+    - mt
+    - notification
+    - oauth-client
+    - organization
+    - project
+    - project.advisor
+    - project.discussion
+    - project.member
+    - project.placeholder
+    - project.report
+    - project.screenshot
+    - project.settings
+    - project.source
+    - project.status
+    - project.task
+    - project.translation
+    - project.webhook
+    - security-log
+    - style-guide
+    - team
+    - tm
+    - user
+    - vendor
+    - webhook
+
+# source: https://api-docs.dash.app/ (offline_access; subdomain:<subdomain> is built from the connection's subdomain field)
+dash:
+    - offline_access
+
 # source: https://docs.databricks.com/en/dev-tools/auth/oauth-m2m.html
 # Databricks M2M (service principal) OAuth uses a single scope.
 # Note: Databricks U2M (user) OAuth also uses `offline_access` (space-separated).
 # See: https://docs.databricks.com/en/dev-tools/auth/oauth-u2m.html
 databricks-account:
     - all-apis
+
+# source: https://docs.databricks.com/api/o-auth/v1/create-custom-o-auth-app-integration + https://docs.databricks.com/api/account/scopes
+databricks-account-oauth:
+    - access-management
+    - all-apis
+    - authentication
+    - billing
+    - disaster-recovery
+    - email
+    - identity
+    - networking
+    - offline_access
+    - openid
+    - profile
+    - provisioning
+    - scim
+    - settings
+    - sql
+    - unity-catalog
 
 # source: https://docs.databricks.com/en/dev-tools/auth/oauth-m2m.html
 # Databricks M2M (service principal) OAuth uses a single scope.
@@ -2745,6 +3303,20 @@ emarsys-oauth:
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 employment-hero: []
 
+# source: https://envoice.stoplight.io/docs/envoice-api/656d3e27e550b-o-auth-2-0-for-server-side-web-apps (Scopes, Offline access) + https://envoice.stoplight.io/docs/envoice-api/12dab89109ded-envoice-api (OpenAPI oauth2 scopes)
+envoice:
+    - accounting.attachments
+    - accounting.attachments.read
+    - accounting.contacts
+    - accounting.contacts.read
+    - accounting.settings
+    - accounting.settings.read
+    - accounting.transactions
+    - accounting.transactions.read
+    - offline_access
+    - user.billing.accounts.read
+    - user.organisations
+
 # source: https://developers.envoy.com/hub/docs/scopes
 envoy:
     - companies.read
@@ -2767,6 +3339,11 @@ etsy: []
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 eventbrite: []
+
+# source: https://free.eway-crm.com/31994/API/swagger.json (securityDefinitions.OAuth2.scopes)
+eway-crm:
+    - api
+    - offline_access
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 exact-online: []
@@ -2980,6 +3557,176 @@ freshbooks:
     - user:time_entries:write
     - user:uploads:read
     - user:uploads:write
+
+# source: https://api.freshservice.com/
+freshservice-oauth:
+    - freshservice.agentgroups.manage
+    - freshservice.agentgroups.manage.itsm
+    - freshservice.agents.fields.view
+    - freshservice.agents.manage
+    - freshservice.agents.roles.view
+    - freshservice.alerts.delete
+    - freshservice.alerts.edit
+    - freshservice.alerts.view
+    - freshservice.announcements.create
+    - freshservice.announcements.delete
+    - freshservice.announcements.edit
+    - freshservice.announcements.view
+    - freshservice.asset_types.create
+    - freshservice.asset_types.delete
+    - freshservice.asset_types.edit
+    - freshservice.asset_types.view
+    - freshservice.assets.delete
+    - freshservice.assets.manage
+    - freshservice.assets.view
+    - freshservice.audit_log.view
+    - freshservice.business_hours.view
+    - freshservice.canned_responses.view
+    - freshservice.changes.create
+    - freshservice.changes.delete
+    - freshservice.changes.edit
+    - freshservice.changes.notes.create
+    - freshservice.changes.notes.delete
+    - freshservice.changes.notes.edit
+    - freshservice.changes.notes.view
+    - freshservice.changes.tasks.create
+    - freshservice.changes.tasks.delete
+    - freshservice.changes.tasks.edit
+    - freshservice.changes.tasks.view
+    - freshservice.changes.time_entries.create
+    - freshservice.changes.time_entries.delete
+    - freshservice.changes.time_entries.edit
+    - freshservice.changes.time_entries.view
+    - freshservice.changes.view
+    - freshservice.contract_types.view
+    - freshservice.contracts.create
+    - freshservice.contracts.edit
+    - freshservice.contracts.view
+    - freshservice.departments.delete
+    - freshservice.departments.fields.view
+    - freshservice.departments.manage
+    - freshservice.departments.view
+    - freshservice.journey_request.cancel
+    - freshservice.journey_request.create
+    - freshservice.journey_request.delete
+    - freshservice.journey_request.edit
+    - freshservice.journey_request.view
+    - freshservice.journey_requests.view
+    - freshservice.journeys.configs.fields.view
+    - freshservice.journeys.view
+    - freshservice.locations.create
+    - freshservice.locations.delete
+    - freshservice.locations.edit
+    - freshservice.locations.view
+    - freshservice.objects.manage
+    - freshservice.offboarding_requests.create
+    - freshservice.offboarding_requests.fields.view
+    - freshservice.offboarding_requests.view
+    - freshservice.onboarding_requests.create
+    - freshservice.onboarding_requests.fields.view
+    - freshservice.onboarding_requests.view
+    - freshservice.oncall.manage
+    - freshservice.oncall.override.manage
+    - freshservice.oncall.view
+    - freshservice.pir_template.manage
+    - freshservice.problems.create
+    - freshservice.problems.delete
+    - freshservice.problems.edit
+    - freshservice.problems.fields.view
+    - freshservice.problems.notes.create
+    - freshservice.problems.notes.delete
+    - freshservice.problems.notes.edit
+    - freshservice.problems.notes.view
+    - freshservice.problems.tasks.create
+    - freshservice.problems.tasks.delete
+    - freshservice.problems.tasks.edit
+    - freshservice.problems.tasks.view
+    - freshservice.problems.time_entries.create
+    - freshservice.problems.time_entries.delete
+    - freshservice.problems.time_entries.edit
+    - freshservice.problems.time_entries.view
+    - freshservice.problems.view
+    - freshservice.products.create
+    - freshservice.products.delete
+    - freshservice.products.update
+    - freshservice.products.view
+    - freshservice.projects.fields.view
+    - freshservice.projects.manage
+    - freshservice.projects.tasks.create
+    - freshservice.projects.tasks.delete
+    - freshservice.projects.tasks.edit
+    - freshservice.projects.view
+    - freshservice.purchase_orders.create
+    - freshservice.purchase_orders.delete
+    - freshservice.purchase_orders.edit
+    - freshservice.purchase_orders.view
+    - freshservice.releases.create
+    - freshservice.releases.delete
+    - freshservice.releases.edit
+    - freshservice.releases.notes.create
+    - freshservice.releases.notes.delete
+    - freshservice.releases.notes.edit
+    - freshservice.releases.notes.view
+    - freshservice.releases.tasks.create
+    - freshservice.releases.tasks.delete
+    - freshservice.releases.tasks.edit
+    - freshservice.releases.tasks.view
+    - freshservice.releases.time_entries.create
+    - freshservice.releases.time_entries.delete
+    - freshservice.releases.time_entries.edit
+    - freshservice.releases.time_entries.view
+    - freshservice.releases.view
+    - freshservice.requesters.create
+    - freshservice.requesters.delete
+    - freshservice.requesters.edit
+    - freshservice.requesters.fields.view
+    - freshservice.requesters.manage
+    - freshservice.requesters.view
+    - freshservice.service_catalog.edit
+    - freshservice.service_catalog.view
+    - freshservice.sla_policies.view
+    - freshservice.solutions.delete
+    - freshservice.solutions.manage
+    - freshservice.solutions.publish
+    - freshservice.solutions.view
+    - freshservice.statuspage.incidents.delete
+    - freshservice.statuspage.incidents.publish
+    - freshservice.statuspage.incidents.view
+    - freshservice.statuspage.maintenances.delete
+    - freshservice.statuspage.maintenances.publish
+    - freshservice.statuspage.maintenances.view
+    - freshservice.statuspage.subscribers.delete
+    - freshservice.statuspage.subscribers.manage
+    - freshservice.statuspage.subscribers.view
+    - freshservice.statuspage.view
+    - freshservice.tickets.conversations.create
+    - freshservice.tickets.conversations.delete
+    - freshservice.tickets.conversations.edit
+    - freshservice.tickets.conversations.view
+    - freshservice.tickets.create
+    - freshservice.tickets.delete
+    - freshservice.tickets.edit
+    - freshservice.tickets.fields.manage
+    - freshservice.tickets.tasks.create
+    - freshservice.tickets.tasks.delete
+    - freshservice.tickets.tasks.edit
+    - freshservice.tickets.tasks.view
+    - freshservice.tickets.time_entries.create
+    - freshservice.tickets.time_entries.delete
+    - freshservice.tickets.time_entries.edit
+    - freshservice.tickets.time_entries.view
+    - freshservice.tickets.view
+    - freshservice.users.manage
+    - freshservice.users.view
+    - freshservice.vendors.create
+    - freshservice.vendors.delete
+    - freshservice.vendors.edit
+    - freshservice.vendors.view
+    - freshservice.workspaces.create
+    - freshservice.workspaces.delete
+    - freshservice.workspaces.edit
+    - freshservice.workspaces.form.view
+    - freshservice.workspaces.view
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 front: []
@@ -3625,6 +4372,33 @@ google-chat:
     - openid
     - profile
 
+# source: https://developers.google.com/workspace/classroom/guides/auth + https://classroom.googleapis.com/$discovery/rest?version=v1
+google-classroom:
+    - https://www.googleapis.com/auth/classroom.addons.student
+    - https://www.googleapis.com/auth/classroom.addons.teacher
+    - https://www.googleapis.com/auth/classroom.announcements
+    - https://www.googleapis.com/auth/classroom.announcements.readonly
+    - https://www.googleapis.com/auth/classroom.courses
+    - https://www.googleapis.com/auth/classroom.courses.readonly
+    - https://www.googleapis.com/auth/classroom.coursework.me
+    - https://www.googleapis.com/auth/classroom.coursework.me.readonly
+    - https://www.googleapis.com/auth/classroom.coursework.students
+    - https://www.googleapis.com/auth/classroom.coursework.students.readonly
+    - https://www.googleapis.com/auth/classroom.courseworkmaterials
+    - https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly
+    - https://www.googleapis.com/auth/classroom.guardianlinks.me.readonly
+    - https://www.googleapis.com/auth/classroom.guardianlinks.students
+    - https://www.googleapis.com/auth/classroom.guardianlinks.students.readonly
+    - https://www.googleapis.com/auth/classroom.profile.emails
+    - https://www.googleapis.com/auth/classroom.profile.photos
+    - https://www.googleapis.com/auth/classroom.push-notifications
+    - https://www.googleapis.com/auth/classroom.rosters
+    - https://www.googleapis.com/auth/classroom.rosters.readonly
+    - https://www.googleapis.com/auth/classroom.student-submissions.me.readonly
+    - https://www.googleapis.com/auth/classroom.student-submissions.students.readonly
+    - https://www.googleapis.com/auth/classroom.topics
+    - https://www.googleapis.com/auth/classroom.topics.readonly
+
 # source: https://accounts.google.com/.well-known/openid-configuration (scopes_supported) + https://developers.google.com/identity/protocols/oauth2/scopes#storage
 google-cloud-storage:
     - email
@@ -3734,6 +4508,13 @@ google-mail:
     - https://www.googleapis.com/auth/gmail.settings.basic
     - https://www.googleapis.com/auth/gmail.settings.sharing
 
+# source: https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server (Gmail MCP server scopes; gmail.settings.basic is only needed for create_filter)
+google-mail-mcp:
+    - https://www.googleapis.com/auth/gmail.compose
+    - https://www.googleapis.com/auth/gmail.modify
+    - https://www.googleapis.com/auth/gmail.readonly
+    - https://www.googleapis.com/auth/gmail.settings.basic
+
 # source: https://developers.google.com/identity/protocols/oauth2/scopes (Meet API scopes)
 google-meet:
     - https://www.googleapis.com/auth/meetings.space.created
@@ -3838,6 +4619,30 @@ grain: []
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 grammarly: []
+
+# source: MEDITECH Greenfield US Core FHIR API Postman collection (SMART on FHIR scope syntax)
+greenfield-meditech:
+    - launch
+    - user/*.*
+    - patient/*.read
+    - patient/AllergyIntolerance.read
+    - patient/CarePlan.read
+    - patient/CareTeam.read
+    - patient/Condition.read
+    - patient/DiagnosticReport.read
+    - patient/DocumentReference.read
+    - patient/Encounter.read
+    - patient/Goal.read
+    - patient/Immunization.read
+    - patient/Location.read
+    - patient/Medication.read
+    - patient/MedicationRequest.read
+    - patient/Observation.read
+    - patient/Patient.read
+    - patient/Practitioner.read
+    - patient/PractitionerRole.read
+    - patient/Procedure.read
+    - patient/ServiceRequest.read
 
 # source: https://developers.greenhouse.io/candidate-ingestion.html (OAuth Scopes)
 greenhouse:
@@ -4739,8 +5544,71 @@ highlevel-white-label:
     - voice-ai-dashboard.readonly
     - workflows.readonly
 
+# source: https://developerportal.thomsonreuters.com/authentication/documents/api-access-mechanism-using-oauth2 (no scopes parameter — API access is governed by the authenticated user's Collaborate permissions)
+highq: []
+
+# source: HitPay Passport scope definitions (parent scopes such as `payments` also grant their `:read`/`:create`/... children)
+hitpay:
+    - business:read
+    - commerce
+    - commerce:create
+    - commerce:delete
+    - commerce:read
+    - commerce:update
+    - customer
+    - customer:create
+    - customer:delete
+    - customer:read
+    - customer:update
+    - payments
+    - payments:cancel
+    - payments:create
+    - payments:read
+    - payments:refund
+
+# source: https://developers.hive.co/docs/auth
+hive:
+    - campaigns:read
+    - contacts:read
+    - contacts:write
+    - events:read
+    - events:write
+    - orders:read
+    - orders:write
+    - segments:read
+    - segments:write
+
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 hover: []
+
+# source: https://www.hubrise.com/developers/api/authentication
+hubrise:
+    - account[all_catalogs.read]
+    - account[all_catalogs.write]
+    - account[all_customer_lists.read]
+    - account[all_customer_lists.write]
+    - account[catalog.read]
+    - account[catalog.write]
+    - account[customer_list.read]
+    - account[customer_list.write]
+    - account[inventory.read]
+    - account[inventory.write]
+    - account[orders.read]
+    - account[orders.write]
+    - location[all_catalogs.read]
+    - location[all_catalogs.write]
+    - location[all_customer_lists.read]
+    - location[all_customer_lists.write]
+    - location[catalog.read]
+    - location[catalog.write]
+    - location[customer_list.read]
+    - location[customer_list.write]
+    - location[inventory.read]
+    - location[inventory.write]
+    - location[orders.read]
+    - location[orders.write]
+    - profile
+    - profile_with_email
 
 # source: https://developers.hubspot.com/docs/guides/apps/authentication/scopes
 hubspot:
@@ -4918,6 +5786,12 @@ hubstaff:
     - tasks:read
     - tasks:write
 
+# source: providers.yaml (no official scopes page or discovery endpoint found)
+imanage: []
+
+# source: https://docs.infor.com/inforos/2026.x/en-us/useradminlib_cloud/apigatewayag_cloud/vya1611685179822.html (scopes are disabled by default; when a tenant enables "Enforced Per Authorized App", the admin defines custom scope names per authorized app — there is no fixed, vendor-wide scope catalog)
+infor: []
+
 # source: https://developers.facebook.com/docs/instagram-basic-display-api/overview/permissions
 instagram:
     - user_media
@@ -5011,6 +5885,17 @@ ironclad:
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 jamf: []
+
+# source: https://identity.prod.jibble.io/.well-known/openid-configuration (scopes_supported)
+jibble:
+    - api1
+    - email
+    - jibble-mcp
+    - offline_access
+    - openid
+    - phone
+    - profile
+    - role
 
 # source: https://developer.atlassian.com/cloud/jira/platform/scopes-for-oauth-2-3LO-and-forge-apps/
 jira:
@@ -5646,6 +6531,56 @@ lever-sandbox:
     - webhooks:read:admin
     - webhooks:write:admin
 
+# source: https://api-portal.lsk.lightspeed.app/quick-start/authentication/access-scopes
+lightspeed-k-series:
+    - financial-api
+    - id-cards
+    - items
+    - offline_access
+    - orders-api
+    - propertymanagement
+    - reservations-api
+    - staff-api
+
+# source: https://developers.lightspeedhq.com/retail/authentication/scopes/
+lightspeed-r-series:
+    - employee:admin
+    - employee:admin_employees
+    - employee:admin_inventory
+    - employee:admin_purchases
+    - employee:admin_shops
+    - employee:admin_void_sale
+    - employee:all
+    - employee:all_read
+    - employee:categories
+    - employee:customers
+    - employee:customers_read
+    - employee:customers_view_gift_card_numbers
+    - employee:inventory
+    - employee:inventory_base
+    - employee:inventory_counts
+    - employee:inventory_counts_reconcile
+    - employee:inventory_read
+    - employee:item_fees
+    - employee:manufacturers
+    - employee:product_cost
+    - employee:product_edit
+    - employee:purchase_orders
+    - employee:register
+    - employee:register_close
+    - employee:register_layaway
+    - employee:register_open
+    - employee:register_read
+    - employee:register_refund
+    - employee:register_withdraw
+    - employee:reports
+    - employee:special_orders
+    - employee:tags
+    - employee:transfers
+    - employee:vendor_returns
+    - employee:vendors
+    - employee:workbench
+
 # source: https://x-series-api.lightspeedhq.com/v1.0/docs/scopes
 lightspeed-retail:
     - audit:read
@@ -5698,6 +6633,10 @@ lightspeed-retail:
     - users:read
     - users:write
     - webhooks
+
+# source: https://ads-developers.yahoo.co.jp/en/ads-api/startup-guide/api-call.html
+line-yahoo-ads:
+    - yahooads
 
 # source: https://linear.app/developers/oauth-2-0-authentication
 linear:
@@ -5758,6 +6697,31 @@ linkhut:
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 listrak: []
 
+# source: https://developer.liveswitch.com/docs/basic-concepts
+liveswitch:
+    - contacts
+    - contacts.write
+    - conversations
+    - conversations.write
+    - documents
+    - email
+    - me
+    - offline_access
+    - openid
+    - organizations
+    - organizations.write
+    - profile
+    - projects
+    - projects.write
+    - recordings
+    - spark-templates
+    - sparks
+    - sparks.write
+    - tags
+    - tags.write
+    - webhooks
+    - webhooks.write
+
 # source: https://developers.lokalise.com/reference/oauth-2-flow
 # source: https://developers.lokalise.com/reference/lokalise-rest-api
 lokalise:
@@ -5793,6 +6757,18 @@ lokalise:
 # source: https://cloud.google.com/looker/docs/api-cors
 looker-oauth:
     - cors_api
+
+# source: https://developers.loyaltylion.com/api-reference/authentication/oauth
+loyaltylion:
+    - read_customers
+    - read_orders
+    - read_reviews
+    - read_unsubscribes
+    - write_configuration
+    - write_customers
+    - write_orders
+    - write_reviews
+    - write_unsubscribes
 
 # source: https://mailchimp.com/developer/marketing/guides/access-user-data-oauth-2/
 mailchimp: []
@@ -5899,6 +6875,16 @@ meta-marketing-api:
     - user_videos
     - whatsapp_business_management
     - whatsapp_business_messaging
+
+# source: https://developers.facebook.com/documentation/ads-commerce/ads-ai-connectors/ads-mcp-server/ads-mcp-server-get-started
+meta-mcp:
+    - ads_management
+    - ads_mcp_management
+    - ads_read
+    - business_management
+    - catalog_management
+    - instagram_basic
+    - pages_show_list
 
 # source: https://learn.microsoft.com/en-us/graph/permissions-reference
 microsoft:
@@ -6400,6 +7386,10 @@ microsoft-admin:
     - UserSettings.Read.All
     - UserSettings.ReadWrite.All
 
+# source: https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow (client credentials only accept the /.default scope)
+microsoft-admin-cert:
+    - https://graph.microsoft.com/.default
+
 # source: https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration (scopes_supported)
 # source: https://learn.microsoft.com/en-us/advertising/guides/authentication-oauth-consent
 # source: providers.yaml default_scopes
@@ -6414,6 +7404,10 @@ microsoft-ads:
 # source: providers.yaml base_url (Microsoft client credentials resource scope pattern)
 microsoft-business-central:
     - https://api.businesscentral.dynamics.com/.default
+
+# source: Azure Portal API permissions picker for "Dynamics CRM" delegated permissions
+microsoft-dataverse:
+    - user_impersonation
 
 # source: Azure Portal API permissions picker for "Dynamics ERP" (Microsoft.ERP)
 microsoft-dynamics-365-finance-and-operations:
@@ -8327,6 +9321,15 @@ monday:
     - workspaces:read
     - workspaces:write
 
+# source: https://developer.moneybird.com/authentication#scopes
+moneybird:
+    - bank
+    - documents
+    - estimates
+    - sales_invoices
+    - settings
+    - time_entries
+
 # source: https://developers.mural.co/public/docs/scopes
 mural:
     - identity:read
@@ -8365,6 +9368,16 @@ nationbuilder:
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 nerdio: []
 
+# source: https://github.com/microsoft/PowerPlatformConnectors/blob/dev/certified-connectors/NetDocuments/apiDefinition.swagger.json (certified NetDocuments connector, securityDefinitions.oauth2_auth.scopes)
+netdocuments:
+    - admin
+    - delete_container
+    - delete_doc
+    - edit
+    - lookup
+    - organize
+    - read
+
 # source: providers.yaml default_scopes
 netsuite:
     - rest_webservices
@@ -8376,6 +9389,34 @@ ninjaone-rmm:
 # source: https://app.ninjarmm.com/.well-known/oauth-authorization-server (scopes_supported)
 ninjaone-rmm-oauth2:
     - monitoring
+
+# source: https://oauth.nooks.in/.well-known/oauth-authorization-server (scopes_supported)
+nooks:
+    - accounts:read
+    - call-dispositions:read
+    - calls:read
+    - calls:write
+    - coaching:read
+    - desktop-notes:read
+    - email-templates:read
+    - emails:read
+    - emails:write
+    - mailboxes:read
+    - notes:write
+    - opportunities:read
+    - prospects:read
+    - prospects:write
+    - search:read
+    - sequence-states:read
+    - sequence-states:write
+    - sequence-steps:read
+    - sequence-steps:write
+    - sequences:read
+    - sequences:write
+    - tasks:read
+    - tasks:write
+    - teams:read
+    - users:read
 
 # source: https://developers.notion.com/docs/authorization
 notion: []
@@ -8923,6 +9964,9 @@ onelogin:
     - phone
     - profile
 
+# source: https://help.aconex.com/apis/implement-smart-construction-platform-oauth/ (no scopes parameter — API access is governed by the authenticated user's Aconex project permissions)
+oracle-aconex: []
+
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 oracle-cloud-identity: []
 
@@ -8953,6 +9997,11 @@ oura:
     - spo2Daily
     - tag
     - workout
+
+# source: https://app.getoutline.com/.well-known/oauth-authorization-server (scopes_supported)
+outline:
+    - read
+    - write
 
 # source: https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration (scopes_supported)
 # source: providers.yaml default_scopes
@@ -9035,7 +10084,7 @@ pagerduty:
     - services.read
     - write
 
-# source: https://app.pandadoc.com/.well-known/oauth-authorization-server (scopes_supported)
+# source: https://app.pandadoc.com/.well-known/oauth-authorization-server + https://app.pandadoc.eu/.well-known/oauth-authorization-server (scopes_supported, identical for both regions)
 pandadoc:
     - read
     - read+write
@@ -9770,6 +10819,21 @@ quickbooks-sandbox:
     - profile
     - project-management.project
 
+# source: https://backboard.railway.com/oauth/.well-known/openid-configuration (scopes_supported) + https://docs.railway.com/integrations/oauth/scopes-and-user-consent
+railway:
+    - email
+    - notifications
+    - offline_access
+    - openid
+    - profile
+    - project:admin
+    - project:member
+    - project:viewer
+    - ssh_keys
+    - workspace:admin
+    - workspace:member
+    - workspace:viewer
+
 # source: https://app.ramp.com/.well-known/openid-configuration (scopes_supported)
 ramp:
     - accounting:read
@@ -9907,6 +10971,13 @@ reddit:
     - wikiedit
     - wikiread
 
+# source: https://developer.revolut.com/docs/business/business-api
+revolut-business:
+    - READ
+    - WRITE
+    - PAY
+    - READ_SENSITIVE_CARD_DATA
+
 # source: https://platform.ringcentral.com/.well-known/openid-configuration (scopes_supported)
 ring-central:
     - A2PSMS
@@ -9989,11 +11060,16 @@ ring-central-sandbox:
     - Voicemail
     - VoipCalling
 
-# source: https://nango.dev/docs/integrations/all/rippling-shop-app (no official OAuth2 scopes documentation found)
+# source: https://nango.dev/docs/api-integrations/rippling-shop-app (no official OAuth2 scopes documentation found)
 rippling-shop-app: []
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 roller: []
+
+# source: https://help.whiplash.com/hc/en-us/articles/360050873291-The-RyderShip-API (scope parameter)
+rydership:
+    - user_read
+    - user_manage
 
 # source: https://accounts.rydoo.com/.well-known/openid-configuration (scopes_supported)
 rydoo:
@@ -10298,6 +11374,9 @@ salesmsg-oauth2:
     - voice:write
     - website-chat:read
     - website-chat:write
+
+# source: https://developers.samsara.com/docs/oauth-20 (no scopes parameter — scopes are set on the OAuth app; admin:read / admin:write only come back in the token response)
+samsara: []
 
 # source: https://developer.concur.com/api-reference/authentication/app-center-learn-more.html
 sap-concur:
@@ -11376,6 +12455,12 @@ tiktok-personal: []
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 timely: []
 
+# source: https://api.stoplight.io/projects/cHJqOjIxMTM5NA/branches/v1/export/openapi.yaml (Profile API, securitySchemes.Authorization.flows.authorizationCode.scopes)
+timocom:
+    - profile:company:read
+    - profile:contact:read
+    - profile:document:read
+
 # source: https://todoist.com/.well-known/oauth-authorization-server (scopes_supported)
 todoist:
     - backups:read
@@ -11388,6 +12473,27 @@ todoist:
 
 # source: providers.yaml (no official scopes page or discovery endpoint found)
 trafft: []
+
+# source: https://transloadit.com/.well-known/oauth-authorization-server (scopes_supported)
+transloadit:
+    - assemblies:read
+    - assemblies:write
+    - assembly_notifications:write
+    - audit_log:read
+    - auth_keys:read
+    - auth_keys:write
+    - billing:read
+    - dam:read
+    - dam:write
+    - queues:read
+    - read
+    - smart_cdn:sign
+    - storage_grants:write
+    - template_credentials:read
+    - template_credentials:write
+    - templates:read
+    - templates:write
+    - write
 
 # source: https://developers.tremendous.com/docs/oauth-20
 tremendous:

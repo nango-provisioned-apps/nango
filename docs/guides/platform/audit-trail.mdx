@@ -1,0 +1,126 @@
+---
+title: "Audit trail"
+sidebarTitle: "Audit trail"
+description: "Review who changed what in your Nango account."
+---
+
+The audit trail records **control-plane** activity in your Nango account — the operations that configure it and manage who can reach it: connection changes, integration settings, teammate roles, sign-ins. From the **data plane**, it records credential reads, such as fetching a connection's credentials through the API.
+
+Each entry captures the actor, the action, the affected resource, and the outcome, so you can answer "who did this, and when" during an incident or a compliance review.
+
+Entries are immutable: Nango never edits or deletes one before its retention period ends.
+
+## Availability
+
+The audit trail is available on the [Enterprise plan](https://nango.dev/pricing), with a default 1 year data retention. [Contact us](https://nango.dev/demo) if you would like a demo.
+
+## View & export
+
+When enabled for your account, the audit trail lives in the Nango dashboard under **Audit trail**, in the menu behind your profile. It covers all activity in your account, across all environments.
+
+### Exporting to CSV
+
+You can export audit trail entries as a CSV, filtered by time window, resource, and action.
+
+A single export returns at most 50,000 entries, most recent first. If your selection holds more, the download still succeeds and the dashboard tells you it was truncated. Narrow the window, or contact support for help with a larger export.
+
+## What is recorded
+
+Each entry records:
+
+| Field | Description |
+|-------|-------------|
+| `id` | A unique ID for the entry, useful when referring to one in a support request |
+| `occurredAt` | When the action happened |
+| `actor` | Who performed it — see [Actors](#actors) |
+| `via` | Only present when the action reached Nango through a Nango support session — see [Nango support access](#nango-support-access) |
+| `resource` and `action` | What was done, for example `connection` + `deleted` |
+| `targets` | What it was done to, such as a connection ID or a teammate's email |
+| `outcome` | `success`, `failure`, or `denied` |
+| `scope` | Whether the action applied to a single environment or to the whole account |
+| `environment` | The environment involved. Empty when `scope` is `account`, because the action was not tied to one |
+| `context` | The originating IP address and user agent, and the interface used: `api` covers both the dashboard and the REST API, `mcp` covers Nango's management MCP server |
+| `metadata` | Detail specific to the action, such as whether a sync run was a full refresh, or the filters an export used |
+
+The audit trail covers the main control-plane operations related to connections, integrations, functions, syncs, API keys, environments, team membership, authentication, and billing. The recorded `resource`s and `action`s are:
+
+| Resource | Actions |
+|----------|---------|
+| `connection` | `created`, `updated`, `metadata_updated`, `refreshed`, `deleted`, `credentials_read` |
+| `integration` | `created`, `updated`, `deleted`, `credentials_read` |
+| `function` | `deployed`, `upgraded`, `updated`, `deleted`, `variant_created`, `variant_deleted`, `variant_updated` |
+| `sync` | `enabled`, `disabled`, `paused`, `started`, `triggered`, `cancelled`, `frequency_changed`, `variant_created`, `variant_deleted` |
+| `api_key` | `created`, `updated`, `deleted`, `credentials_read` |
+| `environment` | `created`, `updated`, `variables_changed`, ~~`webhook_urls_changed`~~ *(historical only)*, `webhook_signing_key_rotated`, `deleted`, `credentials_read` |
+| `member` | `invited`, `invite_accepted`, `invite_declined`, `invite_revoked`, `removed`, `role_changed` |
+| `team` | `updated` |
+| `user` | `updated` |
+| `app_auth` | `login`, `logout`, `signup`, `password_changed`, `password_reset` |
+| `mfa` | `enrolled`, `enabled`, `disabled`, `verified`, `recovery_regenerated` |
+| `billing` | `plan_changed`, `trial_extended`, `details_changed`, `payment_method_added`, `payment_method_removed`, `spend_alert_changed`, `spend_alert_removed` |
+| `audit_trail` | `queried`, `exported` |
+
+`environment.updated` includes changes to environment settings and webhook configuration, including URLs and event subscriptions. Webhook fields appear in `metadata.changedFields` with the `webhooks.*` prefix, such as `webhooks.primary_url`. The former `environment.webhook_urls_changed` event is no longer emitted; existing entries remain available until their retention period ends. To review webhook changes across historical and current records, include both actions in your filters.
+
+`connection.metadata_updated` and `sync.triggered` are recorded for actions taken in the dashboard. The equivalent API endpoints — `POST` / `PATCH /connection/metadata` and `POST /sync/trigger` — are data plane operations and are not recorded; see [Limitations](#limitations).
+
+`function.variant_updated` records the requested `enabled` and `frequency` settings in its metadata. A `frequency` of `null` means the frequency override was reset. Omitted settings are not included.
+
+Secrets, such as API keys and passwords, are stripped from audit log entries.
+
+Two kinds of reads are recorded: queries to the audit trail itself, and reads that return credentials. A credentials read is recorded as `credentials_read`, so you can see who accessed a secret.
+
+Credential reads are recorded from the dashboard and through the API endpoints that manage integrations, API keys, and environments. Requests rejected for lack of permission are recorded too, with the `denied` outcome.
+
+On the data plane, fetching a connection's credentials with `GET /connections/{connectionId}` is recorded as `connection.credentials_read`.
+
+Credential reads cover:
+
+| Resource | Credentials |
+|----------|-------------|
+| `connection` | Connection credentials |
+| `integration` | Integration credentials, such as the client secret |
+| `api_key` | API key secrets |
+| `environment` | Environment secrets, such as the webhook signing key |
+
+<Note>
+Apart from credential reads, the audit trail does not cover data plane operations, such as fetching sync records or proxy requests. See [Limitations](#limitations) for details.
+</Note>
+
+## Actors
+
+| Actor | Meaning |
+|-------|---------|
+| `user` | Someone signed in to the Nango dashboard |
+| `api_key` | A call authenticated with an API key. The entry includes the API key's name. |
+| `task_token` | A function run authenticated with a task capability token. The id is `task:` followed by the task id. The entry is not attributed to the environment's API key. |
+| `connect_session` | The end user who completed a Connect flow, identified by the end-user ID you supplied when creating the session, and their email if you supplied one |
+| `anonymous` | Nango knows an attempt was made but cannot name who made it — a rejected sign-in, for example. The email in the request was never verified, so it appears as the target rather than the actor |
+| `public_key` | A connection created through the [legacy public key flow](/guides/platform/migrations/migrate-from-public-key). The key identifies your environment, not a person, so no end user is named |
+
+### Nango support access
+
+Nango staff may access your account to investigate a support request. Actions taken during such a session carry the `via` field, naming the Nango account that was acting, next to the `actor` the action was performed as. An entry without `via` was not reached through a Nango session.
+
+`via` also carries the id of the individual operator, so two Nango people are distinguishable in your trail. It is an id and never a name or email: it identifies them to Nango, not to you. Ask us and we can tell you who it was.
+
+## Limitations
+
+<Note>
+We can expand audit trail coverage on request. If you need items logged that aren't covered today, please [reach out](https://nango.dev/demo)!
+</Note>
+
+The audit trail covers the control plane and credential reads, but not the rest of the **data plane**: API requests used to work with integrations and exchange data with external APIs.
+
+For example, the following activities are not covered:
+
+| Not recorded | Example |
+|--------------|----------|
+| Reading records from Nango | `GET /records` |
+| Deleting/pruning records in Nango | `PATCH /records` pruning |
+| Setting or updating connection metadata via the API | `POST` / `PATCH /connection/metadata` |
+| Triggering a sync via the API | `POST /sync/trigger` |
+| Proxy requests | Every call through `/proxy` |
+| Tool calls | `POST /connections/:connectionId/tools/:name/calls` |
+| Legacy action executions (deprecated) | `POST /action/trigger` |
+| Reading configuration without secrets | Listing or fetching connections, integrations, or functions |

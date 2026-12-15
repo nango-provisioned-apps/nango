@@ -9,6 +9,15 @@
             "path": "../feature-flags"
         },
         {
+            "path": "../hosted-telemetry"
+        },
+        {
+            "path": "../internal-auth"
+        },
+        {
+            "path": "../kvstore"
+        },
+        {
             "path": "../types"
         },
         {

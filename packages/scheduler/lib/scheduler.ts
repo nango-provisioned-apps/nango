@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { uuidv7 } from 'uuidv7';
 
 import { Err, Ok, stringifyError } from '@nangohq/utils';
@@ -6,13 +8,23 @@ import { defaultSchedulerConfig, noopLogger } from './config.js';
 import { CleaningDaemon } from './daemons/cleaning/cleaning.daemon.js';
 import { ExpiringDaemon } from './daemons/expiring/expiring.daemon.js';
 import { SchedulingDaemon } from './daemons/scheduling/scheduling.daemon.js';
-import { ScheduleTaskAlreadyRunningError } from './errors.js';
 import * as schedules from './models/schedules.js';
 import * as tasks from './models/tasks.js';
 import { logger, setLogger } from './utils/logger.js';
 
 import type { SchedulerConfig, SchedulerEvent } from './config.js';
-import type { AtProps, FromScheduleProps, ImmediateProps, Schedule, ScheduleProps, ScheduleState, Task, TaskState } from './types.js';
+import type {
+    AtProps,
+    CreatedTask,
+    FromScheduleProps,
+    ImmediateProps,
+    Schedule,
+    ScheduleProps,
+    ScheduleState,
+    Task,
+    TaskDebounceOptions,
+    TaskState
+} from './types.js';
 import type { Result, StrictLogger } from '@nangohq/utils';
 import type knex from 'knex';
 import type { JsonObject, JsonValue } from 'type-fest';
@@ -70,6 +82,9 @@ export class Scheduler {
         this.onCallbacks = on;
         this.db = db;
         this.config = config;
+        if (config.limits.debounceKeyMaxTtlMs >= config.daemons.cleaningOlderThanDays * 24 * 60 * 60 * 1000) {
+            throw new Error('limits.debounceKeyMaxTtlMs must be shorter than daemons.cleaningOlderThanDays');
+        }
         setLogger(injectedLogger ?? noopLogger);
 
         const safeOnEvent = (event: SchedulerEvent): void => {
@@ -190,13 +205,16 @@ export class Scheduler {
                 return Err(res.error);
             }
             return Ok(res.value.map(({ group_key, queued }) => ({ groupKey: group_key, queued })));
+        },
+        concurrencyPerGroup: async ({ queryTimeoutMs }: { queryTimeoutMs: number }): Promise<Result<Map<string, number>>> => {
+            return tasks.concurrencyPerGroup(this.db, { queryTimeoutMs });
         }
     };
 
     /**
      * Schedule a task immediately
      * @param props - Scheduling properties or schedule name
-     * @returns Task
+     * @returns The task, and whether it is an existing task holding the debounce key
      * @example
      * const schedulingProps = {
      *         name: 'myName',
@@ -211,12 +229,20 @@ export class Scheduler {
      * };
      * const scheduled = await scheduler.immediate(schedulingProps);
      */
-    public async immediate(props: ImmediateProps | FromScheduleProps): Promise<Result<Task>> {
+    public async immediate(props: ImmediateProps | FromScheduleProps, opts?: { debounce?: TaskDebounceOptions | undefined }): Promise<Result<CreatedTask>> {
+        if (opts?.debounce && opts.debounce.ttlMs > this.config.limits.debounceKeyMaxTtlMs) {
+            return Err(new Error(`Debounce TTL must be at most ${this.config.limits.debounceKeyMaxTtlMs} ms`));
+        }
         if (!('scheduleName' in props)) {
-            return this.at({ ...props, startsAfter: new Date() });
+            const { result, events } = await this.db.transaction((trx) => this.insertTask(trx, { ...props, startsAfter: new Date(), scheduleId: null }, opts));
+            events.forEach((event) => this.onEvent(event));
+            return result;
+        }
+        if (opts?.debounce) {
+            return Err(new Error('Debounce is not supported for schedule runs'));
         }
         const events: SchedulerEvent[] = [];
-        const result = await this.db.transaction<Result<Task>>(async (trx) => {
+        const result = await this.db.transaction<Result<CreatedTask>>(async (trx) => {
             // The schedule must be locked before inserting the task so that concurrent calls and/or scheduling daemon don't attempt to mutate the schedule while we're inserting the task.
             // noWait so that concurrent runs for the same schedule fail immediately instead of piling up
             const getSchedules = await schedules.search(trx, { names: [props.scheduleName], limit: 1, forUpdate: true, noWait: true });
@@ -257,7 +283,7 @@ export class Scheduler {
      * @example
      * const scheduled = await scheduler.at({ ...props, startsAfter: addDays(new Date(), 30) });
      */
-    public async at(props: AtProps): Promise<Result<Task>> {
+    public async at(props: AtProps): Promise<Result<CreatedTask>> {
         const { result, events } = await this.db.transaction((trx) => this.insertTask(trx, { ...props, scheduleId: null }));
         events.forEach((event) => this.onEvent(event));
         return result;
@@ -266,23 +292,28 @@ export class Scheduler {
     /**
      * Create a single task within the given transaction and fire its state callback. A capped task
      * is never created, so it surfaces as an Err and a `task_dropped` event rather than a returned task.
+     * When another task holds the debounce key, that task is returned and nothing is created.
      * Events are returned (not emitted) so the caller can emit them only after the transaction
      * commits, never for work that ends up rolled back.
      */
-    private async insertTask(trx: knex.Knex, taskProps: tasks.TaskProps): Promise<{ result: Result<Task>; events: SchedulerEvent[] }> {
-        const createResult = await tasks.create(trx, [taskProps], { groupTaskCap: this.config.limits.groupTaskCap });
+    private async insertTask(
+        trx: knex.Knex,
+        taskProps: tasks.TaskProps,
+        opts?: { debounce?: TaskDebounceOptions | undefined }
+    ): Promise<{ result: Result<CreatedTask>; events: SchedulerEvent[] }> {
+        const createResult = await tasks.createOne(trx, taskProps, { groupTaskCap: this.config.limits.groupTaskCap, debounce: opts?.debounce });
         if (createResult.isErr()) {
             return { result: Err(createResult.error), events: [] };
         }
-        const task = createResult.value.created[0];
+        const { task, debounced, discarded } = createResult.value;
         if (!task) {
-            if (taskProps.scheduleId && createResult.value.discarded.some((discarded) => discarded.reason === 'conflict')) {
-                return { result: Err(new ScheduleTaskAlreadyRunningError()), events: [] };
-            }
-            const events = createResult.value.discarded
+            const events = discarded
                 .filter((d) => d.reason === 'capped')
                 .map((d): SchedulerEvent => ({ type: 'task_dropped', groupKey: d.props.groupKey, count: 1, reason: 'task_cap' }));
-            return { result: Err(`Failed to create task '${taskProps.name}'`), events };
+            return { result: Err(discarded[0]?.error ?? new Error(`Failed to create task '${taskProps.name}'`)), events };
+        }
+        if (debounced) {
+            return { result: Ok({ task, debounced: true }), events: [] };
         }
         if (task.scheduleId) {
             const scheduleRes = await schedules.setLastScheduledTask(trx, [{ id: task.scheduleId, taskId: task.id, taskState: task.state }]);
@@ -294,7 +325,7 @@ export class Scheduler {
             }
         }
         this.onCallbacks[task.state](task);
-        return { result: Ok(task), events: [] };
+        return { result: Ok({ task, debounced: false }), events: [] };
     }
 
     /**
@@ -357,9 +388,11 @@ export class Scheduler {
     }
 
     /**
-     * Create a recurring schedule
-     * @param props - Schedule properties
-     * @returns Schedule
+     * Create missing recurring schedules and restore deleted schedules.
+     * Existing live schedules only receive frequency and payload changes.
+     * Use explicit state transitions to pause or resume an existing schedule.
+     * @param props - Properties for one schedule or a batch of schedules
+     * @returns The resulting schedule or schedules
      * @example
      * const schedulingProps = {
      *    name: 'schedule-name',
@@ -375,8 +408,52 @@ export class Scheduler {
      * };
      * const schedule = await scheduler.recurring(schedulingProps);
      */
-    public async recurring(props: ScheduleProps): Promise<Result<Schedule>> {
-        return schedules.create(this.db, props);
+    public async recurring(props: ScheduleProps): Promise<Result<Schedule>>;
+    public async recurring(props: ScheduleProps[]): Promise<Result<Schedule[]>>;
+    public async recurring(props: ScheduleProps | ScheduleProps[]): Promise<Result<Schedule | Schedule[]>> {
+        const entries = Array.isArray(props) ? props : [props];
+
+        try {
+            const result = await this.db.transaction(async (trx) => {
+                const created = await schedules.createBatch(trx, entries);
+                if (created.isErr()) {
+                    throw created.error;
+                }
+
+                const updates: { id: string; frequencyMs?: number; payload?: ScheduleProps['payload'] }[] = [];
+                const byName = new Map(created.value.map((schedule) => [schedule.name, schedule]));
+                for (const requested of entries) {
+                    const schedule = byName.get(requested.name);
+                    if (!schedule) {
+                        throw new Error(`Schedule '${requested.name}' missing after creation`);
+                    }
+
+                    const frequencyChanged = schedule.frequencyMs !== requested.frequencyMs;
+                    const payloadChanged = !isDeepStrictEqual(schedule.payload, requested.payload);
+
+                    if (frequencyChanged || payloadChanged) {
+                        updates.push({
+                            id: schedule.id,
+                            ...(frequencyChanged && { frequencyMs: requested.frequencyMs }),
+                            ...(payloadChanged && { payload: requested.payload })
+                        });
+                    }
+                }
+
+                const updated = await schedules.update(trx, updates);
+                if (updated.isErr()) {
+                    throw updated.error;
+                }
+                for (const schedule of updated.value) {
+                    byName.set(schedule.name, schedule);
+                }
+                return Array.from(byName.values());
+            });
+
+            return Ok(Array.isArray(props) ? result : result[0]!);
+        } catch (err) {
+            return Err(err instanceof Error ? err : new Error(stringifyError(err)));
+        }
     }
 
     /**
@@ -562,16 +639,27 @@ export class Scheduler {
      * Set schedule state
      * @param scheduleName - Schedule name
      * @param state - Schedule state
+     * @param preserveIfPaused - If the schedule is currently `PAUSED`, leave it alone regardless of the
+     * requested `state`. Lets a caller request "do this, but don't clobber an existing pause" in one round
+     * trip instead of checking state first and conditionally calling this after.
      * @notes Cancels all running tasks if the schedule is paused or deleted
      * @returns Schedule
      * @example
      * const schedule = await scheduler.setScheduleState({ scheduleName: 'schedule123', state: 'PAUSED' });
      */
-    public async setScheduleState({ scheduleName, state }: { scheduleName: string; state: ScheduleState }): Promise<Result<Schedule>> {
+    public async setScheduleState({
+        scheduleName,
+        state,
+        preserveIfPaused = false
+    }: {
+        scheduleName: string;
+        state: ScheduleState;
+        preserveIfPaused?: boolean;
+    }): Promise<Result<Schedule>> {
         let cancelledTasks: Task[] = [];
         try {
             const schedule = await this.db.transaction(async (trx) => {
-                const transitioned = await this.transitionScheduleStateInTrx(trx, { scheduleName, state });
+                const transitioned = await this.transitionScheduleStateInTrx(trx, { scheduleName, state, preserveIfPaused });
                 if (transitioned.isErr()) {
                     throw transitioned.error;
                 }
@@ -590,10 +678,7 @@ export class Scheduler {
     }
 
     /**
-     * Set the state of many schedules atomically — used to unschedule a deleted function's syncs in one batch.
-     * The whole batch runs in a single transaction: if any schedule fails to transition, the transaction rolls
-     * back so none are changed, and an error is returned (all-or-nothing, so a failing batch is easy to track
-     * and safe to retry). A missing schedule is tolerated (it is already effectively in the target state).
+     * Set the state of many schedules atomically
      */
     public async setScheduleStates({ scheduleNames, state }: { scheduleNames: string[]; state: ScheduleState }): Promise<Result<void>> {
         let cancelledTasks: Task[] = [];
@@ -623,7 +708,7 @@ export class Scheduler {
      */
     private async transitionScheduleStateInTrx(
         trx: knex.Knex.Transaction,
-        { scheduleName, state }: { scheduleName: string; state: ScheduleState }
+        { scheduleName, state, preserveIfPaused = false }: { scheduleName: string; state: ScheduleState; preserveIfPaused?: boolean }
     ): Promise<Result<{ schedule: Schedule | null; cancelledTasks: Task[] }>> {
         // forUpdate = true so that the schedule is locked to prevent any concurrent update or concurrent scheduling of tasks
         const found = await schedules.search(trx, { names: [scheduleName], limit: 1, forUpdate: true });
@@ -636,6 +721,10 @@ export class Scheduler {
         }
         if (schedule.state === state) {
             // No-op if the schedule is already in the desired state
+            return Ok({ schedule, cancelledTasks: [] });
+        }
+        if (preserveIfPaused && schedule.state === 'PAUSED') {
+            // The caller opted not to override an existing pause, regardless of the requested transition — leave it alone.
             return Ok({ schedule, cancelledTasks: [] });
         }
 
@@ -690,11 +779,11 @@ export class Scheduler {
             if (schedule.value[0].frequencyMs === frequencyMs) {
                 return Ok(schedule.value[0]);
             }
-            const res = await schedules.update(trx, { id: schedule.value[0].id, frequencyMs });
+            const res = await schedules.update(trx, [{ id: schedule.value[0].id, frequencyMs }]);
             if (res.isErr()) {
                 return Err(`Error updating schedule frequency '${scheduleName}': ${stringifyError(res.error)}`);
             }
-            return res;
+            return Ok(res.value[0]!);
         });
     }
 
@@ -742,7 +831,7 @@ export class Scheduler {
             logger.error(`Failed to create abort task`, abortTask.error);
             return Err(abortTask.error);
         }
-        return abortTask;
+        return Ok(abortTask.value.task);
     }
 
     /**

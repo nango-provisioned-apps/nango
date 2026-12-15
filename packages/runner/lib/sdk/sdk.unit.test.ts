@@ -3,7 +3,7 @@ import { AxiosError } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Nango } from '@nangohq/node';
-import { ExecutionAbortedSDKError } from '@nangohq/runner-sdk';
+import { ExecutionAbortedSDKError, ExecutionInterruptedSDKError, ExecutionTimeoutSDKError } from '@nangohq/runner-sdk/errors';
 import { ProxyRequest } from '@nangohq/shared';
 import { Ok } from '@nangohq/utils';
 
@@ -11,6 +11,7 @@ import { PersistClient } from '../clients/persist.js';
 import { MapLocks } from './locks.js';
 import { createFunctionFacade, NangoActionRunner, NangoSyncRunner } from './sdk.js';
 
+import type { TelemetryRecorder } from '../telemetry.js';
 import type { CursorPagination, DBSyncConfig, LinkPagination, NangoProps, OffsetPagination, Pagination, Provider } from '@nangohq/types';
 import type { AxiosResponse } from 'axios';
 import type { Mock } from 'vitest';
@@ -521,6 +522,26 @@ describe('Log', () => {
         });
     });
 
+    it('records customer and system log data-transfers as separate telemetry callsites', async () => {
+        const telemetryRecorder = {
+            record: vi.fn(),
+            shutdown: vi.fn().mockResolvedValue(Ok(undefined))
+        } satisfies TelemetryRecorder;
+        const nangoAction = new NangoActionRunner({ ...nangoProps }, { persistClient, telemetryRecorder, locks });
+
+        await nangoAction.log('customer log');
+        await nangoAction['sendLogToPersist']({
+            type: 'log',
+            level: 'info',
+            source: 'internal',
+            message: 'system log',
+            createdAt: new Date().toISOString()
+        });
+
+        expect(telemetryRecorder.record).toHaveBeenNthCalledWith(1, expect.objectContaining({ callsite: 'persist_customer_logs' }));
+        expect(telemetryRecorder.record).toHaveBeenNthCalledWith(2, expect.objectContaining({ callsite: 'persist_system_logs' }));
+    });
+
     it('should enforce type: log message + object + level', async () => {
         await nangoAction.log('hello', { foo: 'bar' }, { level: 'foobar' });
     });
@@ -840,7 +861,7 @@ describe('proxy 401 invalid credentials', () => {
 });
 
 describe('createFunctionFacade', () => {
-    const blockedProperties = ['nango', 'persistClient', 'telemetryRecorder', 'locking', 'checkpointing', 'checkpointKey'] as const;
+    const blockedProperties = ['nango', 'persistClient', 'telemetryRecorder', 'locking', 'checkpointing', 'checkpointKey', 'functionVariant'] as const;
 
     beforeEach(async () => {
         const nodeClient = (await import('@nangohq/node')).Nango;
@@ -896,17 +917,22 @@ describe('createFunctionFacade', () => {
 
         it('hides blocked properties from "in", Object.keys and ownKeys', () => {
             const { facade } = buildActionFacade();
+            const enumerableKeys = Object.keys(facade);
+            const ownKeys = Reflect.ownKeys(facade);
             for (const prop of blockedProperties) {
                 expect(prop in facade).toBe(false);
+                expect(enumerableKeys).not.toContain(prop);
+                expect(ownKeys).not.toContain(prop);
             }
-            expect(Object.keys(facade)).not.toContain('nango');
-            expect(Reflect.ownKeys(facade)).not.toContain('nango');
         });
 
         it('throws when writing to a blocked property', () => {
             const { facade } = buildActionFacade();
             expect(() => {
                 (facade as any).nango = {};
+            }).toThrowError(/is not allowed/);
+            expect(() => {
+                (facade as any).functionVariant = 'other';
             }).toThrowError(/is not allowed/);
         });
 
@@ -1045,6 +1071,7 @@ describe('createFunctionFacade', () => {
             const { facade } = buildActionFacade();
             expect(facade.connectionId).toBe(nangoProps.connectionId);
             expect(facade.providerConfigKey).toBe(nangoProps.providerConfigKey);
+            expect(facade.getVariant()).toBe('base');
         });
 
         it('runs proxy() through the facade', async () => {
@@ -1077,5 +1104,60 @@ describe('createFunctionFacade', () => {
             await expect(facade.batchSave([{ id: '1' }], 'SomeModel')).resolves.toBe(true);
             expect(persistClient.postRecords).toHaveBeenCalledOnce();
         });
+    });
+});
+
+describe('execution lifecycle', () => {
+    beforeEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    const buildSync = () => {
+        const persistClient = new PersistClient({ secretKey: '***' });
+        persistClient.postLog = vi.fn().mockReturnValue(Promise.resolve(Ok(undefined)));
+        // killAfterMs is in the past, so the kill threshold is already exceeded
+        return new NangoSyncRunner({ ...nangoProps, lifecycle: { interruptAfterMs: -2, killAfterMs: -1 } }, { persistClient, locks });
+    };
+
+    it('throws a timeout error when past the kill threshold and no checkpoint was saved', async () => {
+        const nango = buildSync();
+        vi.spyOn(nango, 'getCheckpointRange').mockReturnValue(null);
+        await expect(nango.proxy({ endpoint: '/issues' })).rejects.toThrow(ExecutionTimeoutSDKError);
+    });
+
+    it('throws a timeout error when past the kill threshold and the checkpoint did not change', async () => {
+        const nango = buildSync();
+        vi.spyOn(nango, 'getCheckpointRange').mockReturnValue({ from: { cursor: 'a' }, to: { cursor: 'a' } });
+        await expect(nango.proxy({ endpoint: '/issues' })).rejects.toThrow(ExecutionTimeoutSDKError);
+    });
+
+    it('throws an interrupted error when past the kill threshold and the checkpoint moved forward', async () => {
+        const nango = buildSync();
+        vi.spyOn(nango, 'getCheckpointRange').mockReturnValue({ from: { cursor: 'a' }, to: { cursor: 'b' } });
+        await expect(nango.proxy({ endpoint: '/issues' })).rejects.toThrow(ExecutionInterruptedSDKError);
+    });
+
+    it('throws an interrupted error when the first checkpoint was saved', async () => {
+        const nango = buildSync();
+        vi.spyOn(nango, 'getCheckpointRange').mockReturnValue({ from: null, to: { cursor: 'a' } });
+        await expect(nango.proxy({ endpoint: '/issues' })).rejects.toThrow(ExecutionInterruptedSDKError);
+    });
+});
+
+describe('uncontrolledFetch', () => {
+    it.each([
+        ['action', 'action_script_runtime_error'],
+        ['function', 'function_runtime_error']
+    ] as const)('rejects a %s run with %s', async (scriptType, type) => {
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+        const nango = new NangoActionRunner({ ...nangoProps, scriptType }, { persistClient: new PersistClient({ secretKey: '***' }), locks });
+
+        await expect(nango.uncontrolledFetch({ url: new URL('https://does-not-resolve.invalid/secret') })).rejects.toMatchObject({
+            type,
+            payload: { code: 'url_not_allowed' }
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+        vi.unstubAllGlobals();
     });
 });

@@ -12,7 +12,10 @@ export type PostStripeCollectPayment = ApiEndpoint<{
 
 export interface StripePaymentMethod {
     id: string;
+    brand: string;
     last4: string;
+    expMonth: number;
+    expYear: number;
 }
 
 export type GetStripePaymentMethods = ApiEndpoint<{
@@ -21,16 +24,6 @@ export type GetStripePaymentMethods = ApiEndpoint<{
     Path: '/api/v1/stripe/payment_methods';
     Success: {
         data: StripePaymentMethod[];
-    };
-}>;
-
-export type DeleteStripePayment = ApiEndpoint<{
-    Audit: AuditPolicy<'billing', 'payment_method_removed', 'account'>;
-    Method: 'DELETE';
-    Path: '/api/v1/stripe/payment_methods';
-    Querystring: { payment_id: string };
-    Success: {
-        data: { deleted: boolean };
     };
 }>;
 

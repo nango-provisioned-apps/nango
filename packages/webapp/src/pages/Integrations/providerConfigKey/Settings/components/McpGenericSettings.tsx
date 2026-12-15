@@ -1,12 +1,13 @@
-import { FieldLabel, InputGroup, InputGroupAddon, InputGroupInput } from '@nangohq/design-system';
-
+import { CopyInput } from '@/components/patterns/CopyInput';
 import { EditableInput } from '@/components/patterns/EditableInput';
-import { CopyButton } from '@/components/ui/CopyButton';
+import { ScopesInput } from '@/components/patterns/ScopesInput';
 import { usePatchIntegration } from '@/hooks/useIntegration';
+import { usePermissions } from '@/hooks/usePermissions';
 import { useToast } from '@/hooks/useToast';
 import { validateNotEmpty, validateUrl } from '@/pages/Integrations/utils';
 import { useStore } from '@/store';
-import { defaultCallback } from '@/utils/cloud';
+import { APIError } from '@/utils/api';
+import { SettingsField } from './SettingsLayout';
 
 import type { ApiEnvironment, GetIntegration, PatchIntegration } from '@nangohq/types';
 
@@ -16,9 +17,11 @@ export const McpGenericSettings: React.FC<{ data: GetIntegration['Success']['dat
 }) => {
     const env = useStore((state) => state.env);
     const { toast } = useToast();
+    const { can } = usePermissions();
+    const canEdit = can('environment:integrations:update', environment);
     const { mutateAsync: patchIntegration } = usePatchIntegration(env, integration.unique_key);
 
-    const callbackUrl = environment.callback_url || defaultCallback();
+    const callbackUrl = environment.callback_url;
 
     const onSave = async (field: Partial<PatchIntegration['Body']>) => {
         try {
@@ -34,49 +37,66 @@ export const McpGenericSettings: React.FC<{ data: GetIntegration['Success']['dat
         }
     };
 
-    return (
-        <div className="flex flex-col gap-10">
-            {/* Callback URL */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="callback_url">Callback URL</FieldLabel>
-                <InputGroup>
-                    <InputGroupInput disabled value={callbackUrl} />
-                    <InputGroupAddon align="inline-end">
-                        <CopyButton text={callbackUrl} />
-                    </InputGroupAddon>
-                </InputGroup>
-            </div>
+    const handleScopesChange = async (scopes: string, countDifference: number) => {
+        try {
+            await patchIntegration({
+                authType: template.auth_mode,
+                scopes
+            } as PatchIntegration['Body']);
+            if (countDifference > 0) {
+                const plural = countDifference > 1 ? 'scopes' : 'scope';
+                toast({ title: `Added ${countDifference} new ${plural}`, variant: 'success' });
+            } else {
+                const plural = countDifference < -1 ? 'Scopes' : 'Scope';
+                toast({ title: `${plural} successfully removed`, variant: 'success' });
+            }
+        } catch (err) {
+            let errorMessage = 'Failed to update scopes';
+            if (err instanceof APIError && err.json.error.message) {
+                errorMessage = err.json.error.message;
+            }
+            toast({ title: errorMessage, variant: 'error' });
+            throw new Error(errorMessage);
+        }
+    };
 
-            {/* OAuth Client Name */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="client_name">OAuth Client Name</FieldLabel>
+    return (
+        <div className="flex flex-col gap-6">
+            <SettingsField label="Callback URL" htmlFor="callback_url">
+                <CopyInput id="callback_url" value={callbackUrl} copyLabel="Copy callback URL" />
+            </SettingsField>
+
+            <SettingsField label="OAuth client name" htmlFor="client_name">
                 <EditableInput
                     initialValue={integration.custom?.oauth_client_name || ''}
                     onSave={(value) => onSave({ clientName: value })}
                     validate={validateNotEmpty}
+                    canEdit={canEdit}
                 />
-            </div>
+            </SettingsField>
 
-            {/* OAuth Client URI */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="client_uri">OAuth Client URI</FieldLabel>
+            <SettingsField label="OAuth client URI" htmlFor="client_uri">
                 <EditableInput
                     initialValue={integration.custom?.oauth_client_uri || ''}
                     onSave={(value) => onSave({ clientUri: value })}
                     validate={validateNotEmpty}
+                    canEdit={canEdit}
                 />
-            </div>
+            </SettingsField>
 
-            {/* OAuth Client Logo URI */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="client_logo_uri">OAuth Client Logo URI</FieldLabel>
+            <SettingsField label="OAuth client logo URI" htmlFor="client_logo_uri">
                 <EditableInput
                     initialValue={integration.custom?.oauth_client_logo_uri || ''}
                     onSave={(value) => onSave({ clientLogoUri: value })}
                     placeholder="e.g., https://example.com/logo.png"
                     validate={validateUrl}
+                    canEdit={canEdit}
                 />
-            </div>
+            </SettingsField>
+
+            <SettingsField label="Scopes" htmlFor="scopes">
+                <ScopesInput scopesString={integration.oauth_scopes || ''} onChange={handleScopesChange} readOnly={!canEdit} />
+            </SettingsField>
         </div>
     );
 };

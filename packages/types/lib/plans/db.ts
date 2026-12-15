@@ -1,6 +1,6 @@
+import type { AuditTrailDataPlaneScope } from '../audit-trail/event.js';
 import type { Timestamps } from '../db.js';
-
-type FunctionRuntime = 'runner' | 'lambda';
+import type { FunctionRuntime } from '../runner/runtime.js';
 
 export interface DBPlan extends Timestamps {
     id: number;
@@ -9,6 +9,7 @@ export interface DBPlan extends Timestamps {
         | 'free'
         | 'free-uncapped'
         | 'startup-deal'
+        | 'pay-as-you-go'
         | 'starter-v2'
         | 'growth-v2'
         | 'enterprise'
@@ -29,14 +30,9 @@ export interface DBPlan extends Timestamps {
     orb_future_plan: string | null;
     orb_future_plan_at: Date | null;
     orb_subscribed_at: Date | null;
-
-    // Trial
-    // Remove all values when you upgrade a customer
-    trial_start_at: Date | null;
-    trial_end_at: Date | null;
-    trial_extension_count: number;
-    trial_end_notified_at: Date | null;
-    trial_expired: boolean | null;
+    has_growth_features: boolean;
+    growth_features_starts_at: Date | null;
+    growth_features_ends_at: Date | null;
 
     /**
      * Limit the number of total non-deleted connections
@@ -71,6 +67,12 @@ export interface DBPlan extends Timestamps {
      */
     function_compute_gbms_max: number | null;
 
+    /** Limit the amount of function runtime (in "started seconds") that can be used in a month
+     * Set to null to remove limit
+     * @default null
+     */
+    function_duration_seconds_max: number | null;
+
     /** Limit the number of webhook forwards that can happen in a month
      * Set to null to remove limit
      * @default null
@@ -82,6 +84,12 @@ export interface DBPlan extends Timestamps {
      * @default null
      */
     function_logs_max: number | null;
+
+    /** Limit the amount of billable data transfer (in bytes) that can be used in a month
+     * Set to null to remove limit
+     * @default null
+     */
+    data_transfer_max: number | null;
 
     /**
      * Limit the number of environments that can be created
@@ -127,12 +135,6 @@ export interface DBPlan extends Timestamps {
     api_rate_limit_size: 's' | 'm' | 'l' | 'xl' | '2xl' | '3xl' | '4xl' | '5xl' | '6xl' | '7xl' | '8xl' | '9xl' | '10xl' | '11xl' | '12xl';
 
     /**
-     * Enable or disable machine auto idling
-     * @default true
-     */
-    auto_idle: boolean;
-
-    /**
      * Enable or disable webhooks script
      * @default false
      */
@@ -152,6 +154,24 @@ export interface DBPlan extends Timestamps {
     has_rbac: boolean;
 
     /**
+     * Record control-plane audit trail events
+     * @default false
+     */
+    has_audit_trail_control_plane: boolean;
+
+    /**
+     * Let the customer reach their audit trail, through the dashboard, the API and export
+     * @default false
+     */
+    has_audit_trail_access: boolean;
+
+    /**
+     * Data-plane events recorded on top of the control plane
+     * @default []
+     */
+    audit_trail_data_plane_scopes: AuditTrailDataPlaneScope[];
+
+    /**
      * Enable or disable the ability to override the docs connect url from the connect session
      * @default false
      */
@@ -168,6 +188,9 @@ export interface DBPlan extends Timestamps {
      * @default false
      */
     can_disable_connect_ui_watermark: boolean;
+
+    /** @default true */
+    has_overdue_invoices_banner: boolean;
 
     /**
      * Sync Function Runtime
@@ -198,6 +221,12 @@ export interface DBPlan extends Timestamps {
      * @default "runner"
      */
     on_event_function_runtime: FunctionRuntime;
+
+    /**
+     * Function Runtime
+     * @default "lambda"
+     */
+    function_runtime: FunctionRuntime;
 
     /**
      * Enable or disable records autopruning

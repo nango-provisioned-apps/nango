@@ -1,13 +1,12 @@
 import { flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table';
-import { PauseCircle, Plus, Search, ShieldAlert, TriangleAlert } from 'lucide-react';
+import { ExternalLink, PauseCircle, Plus, Search, ShieldAlert, TriangleAlert } from 'lucide-react';
 import { parseAsArrayOf, parseAsString, useQueryState } from 'nuqs';
 import { useEffect, useMemo, useState } from 'react';
 import { Helmet } from 'react-helmet';
 import { useNavigate } from 'react-router-dom';
 import { useDebounce } from 'react-use';
 
-import { permissions } from '@nangohq/authz';
-import { Button, InputGroup, InputGroupAddon, InputGroupInput } from '@nangohq/design-system';
+import { Button, CopyButton, InputGroup, InputGroupAddon, InputGroupInput, LinkButton } from '@nangohq/design-system';
 
 import { ErrorPageComponent } from '@/components/patterns/ErrorComponent';
 import { IntegrationLogo } from '@/components/patterns/IntegrationLogo';
@@ -15,15 +14,13 @@ import { PermissionGate } from '@/components/patterns/PermissionGate';
 import { Avatar } from '@/components/ui/Avatar';
 import { ButtonLink } from '@/components/ui/ButtonLink';
 import { ComboboxSelect } from '@/components/ui/Combobox';
-import { CopyButton } from '@/components/ui/CopyButton';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { StatusWithIcon } from '@/components/ui/StatusWithIcon';
-import { StyledLink } from '@/components/ui/StyledLink';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/Table';
 import { useConnections } from '@/hooks/useConnections';
-import { useEnvironment } from '@/hooks/useEnvironment';
 import { useListIntegrations } from '@/hooks/useIntegration';
 import { usePermissions } from '@/hooks/usePermissions';
+import { useSearchQueryState } from '@/hooks/useSearchQueryState';
 import DashboardLayout from '@/layout/DashboardLayout';
 import { useStore } from '@/store';
 import { getConnectionDisplayName, getEndUserEmail } from '@/utils/endUser';
@@ -31,7 +28,7 @@ import { formatDateToInternationalFormat } from '@/utils/utils';
 import { ConnectionCount } from './components/ConnectionCount';
 
 import type { ComboboxOption } from '@/components/ui/Combobox';
-import type { ApiConnectionSimple, ApiIntegrationList, GetConnections } from '@nangohq/types';
+import type { ApiConnectionSimple, ApiIntegrationList } from '@nangohq/types';
 import type { ColumnDef } from '@tanstack/react-table';
 
 type ConnectionRow = ApiConnectionSimple & { integration?: ApiIntegrationList };
@@ -52,9 +49,13 @@ const statusOptions: ComboboxOption<StatusFilterValue>[] = [
     { label: 'Paused syncs', value: 'paused' }
 ];
 
-const parseSearch = parseAsString.withDefault('');
 const parseIntegrations = parseAsArrayOf(parseAsString, ',').withDefault([]);
 const parseStatusFilters = parseAsArrayOf(parseAsString, ',').withDefault([]);
+
+function connectionLinkLabel(row: ConnectionRow): string {
+    const displayName = getConnectionDisplayName({ endUser: row.endUser, connectionId: row.connection_id, connectionTags: row.tags });
+    return `${displayName}, ${row.provider_config_key}`;
+}
 
 const columns: ColumnDef<ConnectionRow>[] = [
     {
@@ -103,7 +104,7 @@ const columns: ColumnDef<ConnectionRow>[] = [
             return (
                 <div className="flex gap-1.5 items-center min-w-0">
                     <span className="text-body-extra-small-medium text-text-secondary truncate flex-1 min-w-0">{connection_id}</span>
-                    <CopyButton text={connection_id} />
+                    <CopyButton value={connection_id} label="Copy connection ID" size="sm" inline />
                 </div>
             );
         }
@@ -112,11 +113,12 @@ const columns: ColumnDef<ConnectionRow>[] = [
         accessorKey: 'created_at',
         header: 'Created on',
         size: 80,
+        meta: { cellTitle: (row) => row.created_at },
         cell: ({ row }) => {
             const { created_at } = row.original;
 
             return (
-                <time dateTime={created_at} title={created_at} className="text-code-body-small-regular text-text-muted">
+                <time dateTime={created_at} className="text-code-body-small-regular text-text-muted">
                     {formatDateToInternationalFormat(created_at)}
                 </time>
             );
@@ -166,15 +168,14 @@ const columns: ColumnDef<ConnectionRow>[] = [
 
 export const ConnectionList = () => {
     const env = useStore((state) => state.env);
-    const { data: environmentData } = useEnvironment(env);
-    const environment = environmentData?.environmentAndAccount?.environment;
 
     const { can } = usePermissions();
-    const canCreateTestConnection = can(permissions.canWriteProdConnections) || !environment?.is_production;
+    // Connections are created through a connect session, which requires `connections:update`.
+    const canCreateTestConnection = can('environment:connections:update');
 
     const navigate = useNavigate();
 
-    const [search, setSearch] = useQueryState('search', parseSearch);
+    const [search, setSearch] = useSearchQueryState();
     const [debouncedSearch, setDebouncedSearch] = useState<string>('');
     const [selectedIntegrations, setSelectedIntegrations] = useQueryState('integrations', parseIntegrations);
     const [rawStatusFilters, setSelectedStatusFilters] = useQueryState('status', parseStatusFilters);
@@ -276,12 +277,12 @@ export const ConnectionList = () => {
         }));
     }, [listIntegrationData?.data]);
 
-    if (connectionsError) {
-        return <ErrorPageComponent title="Connections" error={connectionsError.json as GetConnections['Errors']} />;
+    if (connectionsError && !connectionsData) {
+        return <ErrorPageComponent title="Connections" error={connectionsError} />;
     }
 
     return (
-        <DashboardLayout fullWidth title="Connections">
+        <DashboardLayout>
             <Helmet>
                 <title>Connections - Nango</title>
             </Helmet>
@@ -324,7 +325,7 @@ export const ConnectionList = () => {
                                                 variant="outline"
                                                 size="sm"
                                                 onClick={() => {
-                                                    navigate(`/${env}/integrations/create`);
+                                                    navigate(`/${env}/catalog`);
                                                 }}
                                             >
                                                 <Plus className="size-4" /> Add
@@ -402,14 +403,14 @@ export const ConnectionList = () => {
                                         {table.getRowModel().rows.map((row) => (
                                             <TableRow
                                                 key={row.id}
-                                                className="h-16 cursor-pointer"
-                                                onClick={() => {
-                                                    navigate(`/${env}/connections/${row.original.provider_config_key}/${row.original.connection_id}`);
-                                                }}
+                                                className="h-16"
+                                                href={`/${env}/connections/${row.original.provider_config_key}/${row.original.connection_id}`}
                                             >
-                                                {row.getVisibleCells().map((cell) => (
+                                                {row.getVisibleCells().map((cell, index) => (
                                                     <TableCell
                                                         key={cell.id}
+                                                        rowLinkLabel={index === 0 ? connectionLinkLabel(row.original) : undefined}
+                                                        title={cell.column.columnDef.meta?.cellTitle?.(row.original)}
                                                         style={{
                                                             maxWidth: cell.column.getSize() !== 0 ? cell.column.getSize() : undefined
                                                         }}
@@ -435,9 +436,12 @@ export const ConnectionList = () => {
                             <h3 className="text-title-body text-text-strong">Connect to an external API</h3>
                             <p className="text-text-secondary text-body-medium-regular">
                                 Connections can be created by using{' '}
-                                <StyledLink to="https://nango.dev/docs/guides/auth/auth-guide" type="external">
-                                    Nango Connect
-                                </StyledLink>
+                                <LinkButton asChild size="lg">
+                                    <a href="https://nango.dev/docs/guides/auth/setup#auth-from-your-app" target="_blank" rel="noopener noreferrer">
+                                        Nango Connect
+                                        <ExternalLink />
+                                    </a>
+                                </LinkButton>
                                 , or manually here.
                             </p>
                             <ButtonLink to={`/${env}/connections/create`} size="lg">

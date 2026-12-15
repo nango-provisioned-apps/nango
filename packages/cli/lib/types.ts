@@ -1,9 +1,13 @@
+export const SOURCEMAP_OPTIONS = ['inline', 'false'] as const;
+export type SourcemapOption = (typeof SOURCEMAP_OPTIONS)[number];
+
 export interface GlobalOptions {
     autoConfirm: boolean;
     debug: boolean;
     interactive: boolean;
     dependencyUpdate: boolean;
     telemetry?: boolean;
+    sourcemap?: SourcemapOption;
 }
 
 export type ENV = 'local' | 'cloud';
@@ -16,6 +20,7 @@ export interface DeployOptions extends GlobalOptions {
     action?: string;
     allowDestructive?: boolean;
     integration?: string;
+    header?: string[];
 }
 
 export interface InternalDeployOptions {

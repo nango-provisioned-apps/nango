@@ -1,18 +1,22 @@
 import type { AccountApiKeyScope } from '../api-keys/scopes.js';
 import type { ApiEndpoint, ApiError } from '../api.js';
 import type { AuditPolicy } from '../audit-trail/event.js';
+import type { MFACredential } from '../mfa/credential.js';
 import type { ApiUser } from '../user/api.js';
+import type { SignupAcquisition } from './acquisition.js';
 
 export interface AccountApiKey {
     id: number;
+    uuid: string;
     display_name: string;
     scopes: AccountApiKeyScope[];
+    secret: string;
     last_used_at: string | null;
     created_at: string;
 }
 
 export type ListAccountApiKeys = ApiEndpoint<{
-    Audit: { kind: 'no-audit'; reason: 'non-auditable' };
+    Audit: AuditPolicy<'api_key', 'credentials_read', 'account'>;
     Method: 'GET';
     Path: '/api/v1/account/api-keys';
     Success: { data: AccountApiKey[] };
@@ -24,9 +28,7 @@ export type CreateAccountApiKey = ApiEndpoint<{
     Path: '/api/v1/account/api-keys';
     Body: { display_name: string };
     Success: {
-        data: Omit<AccountApiKey, 'last_used_at'> & {
-            secret: string;
-        };
+        data: Omit<AccountApiKey, 'last_used_at'>;
     };
     Error: ApiError<'conflict' | 'resource_capped'>;
 }>;
@@ -50,14 +52,16 @@ export type PostSignup = ApiEndpoint<{
         password: string;
         token?: string | undefined;
         foundUs?: string | undefined;
+        acquisition?: SignupAcquisition | undefined;
     };
     Error:
         | ApiError<'email_already_verified'>
         | ApiError<'error_creating_user'>
         | ApiError<'user_already_exists'>
         | ApiError<'error_creating_account'>
-        | ApiError<'invalid_invite_token'>
-        | ApiError<'email_not_verified'>;
+        | ApiError<'not_found'>
+        | ApiError<'email_not_verified'>
+        | ApiError<'disposable_email'>;
     Success: {
         data: {
             uuid: string;
@@ -165,8 +169,9 @@ export type PutResetPassword = ApiEndpoint<{
     Body: {
         token: string;
         password: string;
+        mfa?: MFACredential | undefined;
     };
-    Error: ApiError<'user_not_found'> | ApiError<'invalid_token'>;
+    Error: ApiError<'user_not_found'> | ApiError<'invalid_token'> | ApiError<'invalid_mfa_code'> | ApiError<'mfa_code_required'>;
     Success: {
         success: true;
     };
@@ -180,7 +185,9 @@ export type PostManagedSignup = ApiEndpoint<{
     Path: '/api/v1/account/managed/signup';
     Body: {
         provider: 'GoogleOAuth';
+        acquisition?: SignupAcquisition | undefined;
         token?: string | undefined;
+        returnTo?: string | undefined;
     };
     Success: {
         data: {

@@ -1,9 +1,181 @@
+import { createPrivateKey, createPublicKey } from 'node:crypto';
+
 import * as z from 'zod';
 
 import { DEFAULT_NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST, mergeProxyBaseUrlOverrideDenylist } from '../proxy/baseUrlOverrideDenylist.js';
 import { roles } from '../roles.js';
+import { highCardinalityDimensionsSchema } from '../telemetry/highCardinalityDimensions.js';
+
+import type { AuditTrailDataPlaneScope, InternalAuthPublicKey } from '@nangohq/types';
 
 const PUBSUB_SUBJECTS = ['user', 'usage', 'team', 'lambda_keep_warm', 'audit'] as const;
+
+export const DEFAULT_RUNNER_EGRESS_NANGO_POD_SELECTOR = {
+    matchExpressions: [{ key: 'app.kubernetes.io/component', operator: 'In' as const, values: ['persist', 'jobs', 'server'] }]
+};
+
+export const DEFAULT_RUNNER_EGRESS_NANGO_PORTS = [80];
+
+/** Kubernetes qualified name: 1–63 chars, alphanumeric, with `-`, `_`, `.` in the middle. */
+const K8S_LABEL_NAME = /^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$/;
+/** DNS-1123 subdomain used as an optional label-key prefix (max 253). */
+const K8S_DNS1123_SUBDOMAIN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+const DNS1123_LABEL_MAX_LENGTH = 63;
+const DNS1123_SUBDOMAIN_MAX_LENGTH = 253;
+
+function isK8sLabelName(name: string): boolean {
+    return name.length >= 1 && name.length <= 63 && K8S_LABEL_NAME.test(name);
+}
+
+/** RFC 1123 subdomain: total ≤253, each label ≤63. The regex alone does not cap per-label length. */
+function isK8sDns1123Subdomain(prefix: string): boolean {
+    if (prefix.length < 1 || prefix.length > DNS1123_SUBDOMAIN_MAX_LENGTH || !K8S_DNS1123_SUBDOMAIN.test(prefix)) {
+        return false;
+    }
+    return prefix.split('.').every((label) => label.length <= DNS1123_LABEL_MAX_LENGTH);
+}
+
+/** Kubernetes label key: `[prefix/]name`. Prefix is a DNS-1123 subdomain. */
+function isK8sLabelKey(key: string): boolean {
+    const parts = key.split('/');
+    if (parts.length === 1) {
+        return isK8sLabelName(parts[0]!);
+    }
+    const prefix = parts[0];
+    const name = parts[1];
+    if (parts.length !== 2 || prefix === undefined || name === undefined) {
+        return false;
+    }
+    return isK8sDns1123Subdomain(prefix) && isK8sLabelName(name);
+}
+
+/** Kubernetes label value: empty or a qualified name, max 63 chars. */
+function isK8sLabelValue(value: string): boolean {
+    return value.length <= 63 && (value === '' || K8S_LABEL_NAME.test(value));
+}
+
+const k8sLabelKeySchema = z.string().refine(isK8sLabelKey, {
+    message: 'RUNNER_EGRESS_NANGO_POD_SELECTOR contains an invalid Kubernetes label key'
+});
+const k8sLabelValueSchema = z.string().refine(isK8sLabelValue, {
+    message: 'RUNNER_EGRESS_NANGO_POD_SELECTOR contains an invalid Kubernetes label value'
+});
+
+const runnerEgressNangoPortsSchema = z
+    .string()
+    .optional()
+    .transform((s, ctx) => {
+        if (s === undefined || s.trim() === '') {
+            return [...DEFAULT_RUNNER_EGRESS_NANGO_PORTS];
+        }
+        const ports = new Set<number>();
+        for (const part of s.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed === '') {
+                continue;
+            }
+            const port = Number(trimmed);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+                ctx.addIssue(`Invalid port in RUNNER_EGRESS_NANGO_PORTS: ${part}`);
+                return z.NEVER;
+            }
+            ports.add(port);
+        }
+        if (ports.size === 0) {
+            ctx.addIssue('RUNNER_EGRESS_NANGO_PORTS must include at least one port');
+            return z.NEVER;
+        }
+        return [...ports].sort((a, b) => a - b);
+    });
+
+// A Record, so adding a scope to the type fails to compile until it is listed here.
+const AUDIT_TRAIL_DATA_PLANE_SCOPES: Record<AuditTrailDataPlaneScope, true> = { read_credentials: true };
+
+function isAuditTrailDataPlaneScope(value: string): value is AuditTrailDataPlaneScope {
+    return Object.hasOwn(AUDIT_TRAIL_DATA_PLANE_SCOPES, value);
+}
+
+const auditTrailDataPlaneScopesSchema = z
+    .string()
+    .optional()
+    .transform((s, ctx): AuditTrailDataPlaneScope[] => {
+        const value = s?.trim() ?? '';
+        if (value === '' || value === 'all') {
+            return Object.keys(AUDIT_TRAIL_DATA_PLANE_SCOPES) as AuditTrailDataPlaneScope[];
+        }
+        if (value === 'none') {
+            return [];
+        }
+        const scopes = new Set<AuditTrailDataPlaneScope>();
+        for (const part of value.split(',')) {
+            const scope = part.trim();
+            if (!isAuditTrailDataPlaneScope(scope)) {
+                ctx.addIssue(`Invalid scope in FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: ${part}`);
+                return z.NEVER;
+            }
+            scopes.add(scope);
+        }
+        return [...scopes];
+    });
+
+const runnerEgressNangoPodSelectorSchema = z
+    .string()
+    .optional()
+    .transform((s, ctx) => {
+        if (s === undefined || s.trim() === '') {
+            return structuredClone(DEFAULT_RUNNER_EGRESS_NANGO_POD_SELECTOR);
+        }
+        try {
+            return JSON.parse(s) as unknown;
+        } catch {
+            ctx.addIssue(`Invalid JSON in RUNNER_EGRESS_NANGO_POD_SELECTOR`);
+            return z.NEVER;
+        }
+    })
+    .pipe(
+        z
+            .object({
+                matchLabels: z
+                    .record(z.string(), k8sLabelValueSchema)
+                    .refine((labels) => Object.keys(labels).every(isK8sLabelKey), {
+                        message: 'RUNNER_EGRESS_NANGO_POD_SELECTOR contains an invalid Kubernetes label key'
+                    })
+                    .optional(),
+                matchExpressions: z
+                    .array(
+                        z
+                            .object({
+                                key: k8sLabelKeySchema,
+                                operator: z.enum(['In', 'NotIn', 'Exists', 'DoesNotExist']),
+                                values: z.array(k8sLabelValueSchema).optional()
+                            })
+                            .strict()
+                            .refine(
+                                (expr) => {
+                                    const hasValues = expr.values !== undefined && expr.values.length > 0;
+                                    if (expr.operator === 'In' || expr.operator === 'NotIn') {
+                                        return hasValues;
+                                    }
+                                    return !hasValues;
+                                },
+                                {
+                                    message:
+                                        'RUNNER_EGRESS_NANGO_POD_SELECTOR matchExpressions require values for In/NotIn and must omit values for Exists/DoesNotExist'
+                                }
+                            )
+                    )
+                    .optional()
+            })
+            .strict()
+            .refine(
+                (sel) => {
+                    const hasLabels = sel.matchLabels !== undefined && Object.keys(sel.matchLabels).length > 0;
+                    const hasExpressions = sel.matchExpressions !== undefined && sel.matchExpressions.length > 0;
+                    return hasLabels || hasExpressions;
+                },
+                { message: 'RUNNER_EGRESS_NANGO_POD_SELECTOR must select specific pods (empty selector is not allowed)' }
+            )
+    );
 
 function outboundUrlPolicySchema(varName: string) {
     return z
@@ -35,6 +207,58 @@ function outboundUrlPolicySchema(varName: string) {
         );
 }
 
+const INTERNAL_AUTH_KID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const INTERNAL_AUTH_RAW_PUBLIC_KEY = /^[A-Za-z0-9_-]{43}$/;
+
+/** JSON array of `{ kid, publicKey }`. Blank or unset is an empty list. */
+function internalAuthPublicKeysSchema(varName: string) {
+    return z
+        .string()
+        .optional()
+        .transform((raw, ctx) => {
+            const value = raw?.trim();
+            if (!value) {
+                return [];
+            }
+            try {
+                return JSON.parse(value) as unknown;
+            } catch {
+                ctx.addIssue(`Invalid JSON in ${varName}`);
+                return z.NEVER;
+            }
+        })
+        .pipe(
+            z
+                .array(
+                    z.object({
+                        kid: z.string().regex(INTERNAL_AUTH_KID),
+                        publicKey: z.string().regex(INTERNAL_AUTH_RAW_PUBLIC_KEY)
+                    })
+                )
+                .check((payload) => {
+                    const seen = new Set<string>();
+                    for (const [index, entry] of payload.value.entries()) {
+                        if (seen.has(entry.kid)) {
+                            payload.issues.push({
+                                code: 'custom',
+                                message: `${varName} repeats kid ${entry.kid}`,
+                                path: [index, 'kid'],
+                                input: entry.kid
+                            });
+                        }
+                        seen.add(entry.kid);
+                    }
+                })
+        );
+}
+
+// The audit consumer's ClickHouse write may use this share of the SQS visibility timeout; the rest covers the
+// batch window and the delete.
+export const AUDIT_CONSUMER_WRITE_TIMEOUT_FRACTION_OF_VISIBILITY = 2 / 3;
+
+export const EMAIL_PROVIDERS = ['mailgun', 'smtp', 'ses', 'http', 'none'] as const;
+export type EmailProviderName = (typeof EMAIL_PROVIDERS)[number];
+
 const ENVS_SHAPE = z.object({
     // Node ecosystem
     NODE_ENV: z.enum(['production', 'staging', 'development', 'test']).default('development'), // TODO: a better name would be NANGO_ENV
@@ -44,13 +268,15 @@ const ENVS_SHAPE = z.object({
 
     // Dockerfile
     GIT_HASH: z.string().optional(),
+    // Stamped by the managed release workflow
+    NANGO_MANAGED_VERSION: z.string().optional(),
 
     // Auth
     WORKOS_API_KEY: z.string().optional(),
     WORKOS_CLIENT_ID: z.string().optional(),
     NANGO_DASHBOARD_USERNAME: z.string().optional(),
     NANGO_DASHBOARD_PASSWORD: z.string().optional(),
-    LOCAL_NANGO_USER_ID: z.coerce.number().optional(),
+    LOCAL_NANGO_USER_ID: z.coerce.number().int().nonnegative().optional(),
     AUTH_ALLOW_SIGNUP: z.stringbool().optional().default(true),
     DEFAULT_USER_ROLE: z.enum(roles).optional().default('administrator'),
     AUTH_SHADOW_CACHE_TTL_MS: z.coerce.number().int().positive().optional().default(60_000), // 1 minute
@@ -60,14 +286,29 @@ const ENVS_SHAPE = z.object({
     // changes stay visible until it elapses. Avoid raising it beyond 1 minute unless strictly
     // necessary — a larger TTL widens that eventual-consistency window. Read once at startup.
     AUTH_PERSIST_CONTEXT_CACHE_TTL_MS: z.coerce.number().int().positive().max(60_000).optional().default(60_000), // 1 minute
+    // In-process cache of the account context loaded for a task capability token. Separate from the
+    // persist cache so the two lookups can be toggled independently. Uses the persist TTL.
+    AUTH_TASK_TOKEN_CONTEXT_CACHE_ENABLED: z.stringbool().optional().default(false),
+
+    // License configuration options
+    NANGO_LICENSE: z.string().optional(),
+    NANGO_LICENSE_CHECK: z.stringbool().optional().default(true),
 
     // API
     NANGO_PORT: z.coerce.number().optional().default(3003), // Sync those two ports?
     SERVER_PORT: z.coerce.number().optional().default(3003),
     NANGO_SERVER_URL: z.url().optional(),
+    // Where the dashboard sends its API requests. Defaults to NANGO_SERVER_URL when unset.
+    // `/` keeps requests on whichever host served the dashboard (same-origin).
+    NANGO_DASHBOARD_API_URL: z.url().or(z.literal('/')).optional(),
     NANGO_MANAGEMENT_MCP_SERVER_URL: z.url().optional(),
+    NANGO_OPENAI_APPS_CHALLENGE_TOKEN: z.string().optional(),
+    NANGO_OAUTH_SERVER_BASE_URL: z.url().optional(),
+    NANGO_OAUTH_SERVER_COOKIE_KEYS: z.string().optional(),
+    NANGO_OAUTH_SERVER_JWKS: z.string().optional(),
     NANGO_SERVER_KEEP_ALIVE_TIMEOUT: z.coerce.number().optional().default(61_000),
     DEFAULT_RATE_LIMIT_PER_MIN: z.coerce.number().min(1).optional().default(200),
+    NANGO_CATALOG_CODE_RATE_LIMIT_PER_DAY: z.coerce.number().int().min(0).optional().default(500),
     NANGO_CACHE_ENV_KEYS: z.stringbool().optional().default(false),
     NANGO_SERVER_WEBSOCKETS_PATH: z.string().optional(),
     NANGO_ADMIN_INVITE_TOKEN: z.string().optional(),
@@ -83,6 +324,10 @@ const ENVS_SHAPE = z.object({
     SERVER_EGRESS_TELEMETRY_FLUSH_INTERVAL_MS: z.coerce.number().int().nonnegative().default(60_000),
     SERVER_EGRESS_TELEMETRY_MAX_QUEUE_SIZE: z.coerce.number().int().positive().default(100_000),
     NANGO_PROXY_BASE_URL_OVERRIDE_ENABLED: z.stringbool().optional().default(true),
+    // OAuth URL host checks on integrations with the customer's own OAuth app. Nango-managed credentials always enforce.
+    NANGO_OAUTH_HOST_CHECK: z.enum(['enforce', 'log', 'off']).optional().default('enforce'),
+    // How config values are put into provider URL templates. "legacy" brings back the decode-and-retry for an invalid URL; emergency use only.
+    NANGO_URL_INTERPOLATION: z.enum(['strict', 'legacy']).optional().default('strict'),
     NANGO_PROXY_BASE_URL_OVERRIDE_DENYLIST: z
         .string()
         .optional()
@@ -110,11 +355,32 @@ const ENVS_SHAPE = z.object({
                 return z.NEVER;
             }
         }),
+    NANGO_PROXY_MAX_RETRY_WAIT_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .default(10 * 60 * 1000), // 10 minutes
+    // A proxy request fails once no bytes arrive for this long (see ProxyRequest for the exact axios semantics)
+    NANGO_PROXY_IDLE_TIMEOUT_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .default(5 * 60 * 1000), // 5 minutes
+    NANGO_WEBHOOK_MAX_RETRY_WAIT_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .default(10 * 60 * 1000), // 10 minutes
     // Outbound URL policy (JSON), consumed by @nangohq/egress for proxy/webhook/uncontrolledFetch paths.
     NANGO_OUTBOUND_URL_POLICY: outboundUrlPolicySchema('NANGO_OUTBOUND_URL_POLICY'),
     // Outbound URL policy overlay for OAuth/token flows. Applied on top of NANGO_OUTBOUND_URL_POLICY,
     // but RFC1918 blocking defaults off (configurable) so self-hosted token endpoints keep working.
     NANGO_OUTBOUND_URL_POLICY_OAUTH: outboundUrlPolicySchema('NANGO_OUTBOUND_URL_POLICY_OAUTH'),
+    // Outbound URL policy overlay for MCP OAuth flows. Applied on top of the OAuth policy, always https only.
+    NANGO_OUTBOUND_URL_POLICY_MCP: outboundUrlPolicySchema('NANGO_OUTBOUND_URL_POLICY_MCP'),
 
     // Connect
     NANGO_PUBLIC_CONNECT_URL: z.url().optional(),
@@ -135,11 +401,16 @@ const ENVS_SHAPE = z.object({
     CRON_DELETE_OLD_SYNCS_LIMIT: z.coerce.number().optional().default(25),
     CRON_DELETE_OLD_CONFIGS_MAX_DAYS: z.coerce.number().optional().default(31),
     CRON_DELETE_OLD_SYNC_CONFIGS_MAX_DAYS: z.coerce.number().optional().default(31),
+    CRON_DELETE_OLD_FUNCTION_CONFIGS_MAX_DAYS: z.coerce.number().optional().default(31),
     CRON_DELETE_OLD_CONNECTIONS_MAX_DAYS: z.coerce.number().optional().default(31),
     CRON_DELETE_OLD_ENVIRONMENTS_MAX_DAYS: z.coerce.number().optional().default(31),
     CRON_REFRESH_CONNECTIONS_EVERY_MIN: z.coerce.number().optional().default(10),
     CRON_REFRESH_CONNECTIONS_LIMIT: z.coerce.number().optional().default(100),
+    CRON_MANAGE_GROWTH_ADDONS_EVERY_MIN: z.coerce.number().optional().default(60),
     CRON_LAMBDA_KEEP_WARM_EVERY_MINUTES: z.coerce.number().optional().default(0),
+    // How long server shutdown waits for an in-flight keep-warm run before stopping it.
+    // Must fit in the pod's termination grace period, after the preStop hook and SERVER_SHUTDOWN_DELAY_MS.
+    CRON_LAMBDA_KEEP_WARM_SHUTDOWN_DRAIN_MS: z.coerce.number().int().nonnegative().optional().default(15_000),
     // Billing-events S3 export cron (hourly). Value is the minute-of-the-hour the
     // cron fires on (0–59). -1 (default) disables the cron entirely. 15 gives
     // ClickHouse a ~15min buffer to ingest the previous UTC day's tail before we
@@ -192,8 +463,15 @@ const ENVS_SHAPE = z.object({
     ORCHESTRATOR_SCHEDULING_TICK_INTERVAL_MS: z.coerce.number().optional().default(100),
     ORCHESTRATOR_BACKPRESSURE_MONITORING_TICK_INTERVAL_MS: z.coerce.number().optional().default(10000),
     ORCHESTRATOR_BACKPRESSURE_MONITORING_TOP_N: z.coerce.number().optional().default(10),
+    ORCHESTRATOR_CONCURRENCY_SAMPLING_TICK_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .refine((ms) => ms === 0 || ms >= 1000, { message: 'must be 0 (disabled) or at least 1000' })
+        .default(1000),
+    ORCHESTRATOR_CONCURRENCY_SAMPLING_QUERY_TIMEOUT_MS: z.coerce.number().int().min(1000).max(5000).default(1000),
     ORCHESTRATOR_TASK_CREATED_EVENT_DEBOUNCE_MS: z.coerce.number().optional().default(100),
     ORCHESTRATOR_TASK_CREATED_PER_GROUP_COUNT_MAX: z.coerce.number().optional().default(10_000),
+    ORCHESTRATOR_THROTTLED_IMMEDIATE_PER_MIN: z.coerce.number().int().nonnegative().optional().default(0),
     ORCHESTRATOR_DB_SSL: z.stringbool().optional().default(false),
     ORCHESTRATOR_EXPIRING_TASKS_BATCH_SIZE: z.coerce.number().optional().default(1000),
 
@@ -206,6 +484,9 @@ const ENVS_SHAPE = z.object({
     TASKS_DB_POOL_MAX: z.coerce.number().optional().default(10),
 
     // Jobs
+    // When false, action start logs omit the action input. The start message itself is still written.
+    NANGO_LOG_FUNCTION_INPUT: z.stringbool().optional().default(true),
+    NANGO_LOG_FUNCTION_OUTPUT: z.stringbool().optional().default(true),
     JOBS_SERVICE_URL: z.url().optional().default('http://localhost:3005'),
     JOBS_NAMESPACE: z.string().optional().default('nango'),
     NANGO_JOBS_PORT: z.coerce.number().optional().default(3005),
@@ -240,6 +521,10 @@ const ENVS_SHAPE = z.object({
                 maxConcurrency: 200
             },
             {
+                groupKeyPattern: 'function*',
+                maxConcurrency: 200
+            },
+            {
                 groupKeyPattern: 'webhook*',
                 maxConcurrency: 200
             },
@@ -252,6 +537,13 @@ const ENVS_SHAPE = z.object({
     ACTION_ENVIRONMENT_MAX_CONCURRENCY: z.coerce.number().optional().default(500),
     WEBHOOK_ENVIRONMENT_MAX_CONCURRENCY: z.coerce.number().optional().default(500),
     ON_EVENT_ENVIRONMENT_MAX_CONCURRENCY: z.coerce.number().optional().default(100),
+
+    // Self-hosting
+    NANGO_SELF_HOSTING_PORT: z.coerce.number().optional().default(3010),
+    NANGO_SELF_HOSTING_KEEP_ALIVE_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(61_000),
+    NANGO_SELF_HOSTING_DATABASE_URL: z.url().optional(),
+    NANGO_SELF_HOSTING_DATABASE_SSL: z.stringbool().optional().default(false),
+    NANGO_SELF_HOSTING_DB_POOL_MAX: z.coerce.number().int().positive().optional().default(5),
 
     // Runner
     RUNNER_SECRET_KEY: z.string().optional(),
@@ -285,6 +577,8 @@ const ENVS_SHAPE = z.object({
     RUNNER_URL: z.url().optional(),
     RUNNER_MEMORY_WARNING_THRESHOLD: z.coerce.number().optional().default(85),
     RUNNER_NAMESPACE: z.string().optional().default('nango'),
+    RUNNER_EGRESS_NANGO_POD_SELECTOR: runnerEgressNangoPodSelectorSchema,
+    RUNNER_EGRESS_NANGO_PORTS: runnerEgressNangoPortsSchema,
     RUNNER_HTTP_LOG_SAMPLE_PCT: z.coerce.number().optional(),
     NAMESPACE_PER_RUNNER: z.stringbool().optional().default(false),
     RUNNER_CLIENT_HEADERS_TIMEOUT_MS: z.coerce.number().optional().default(10_000),
@@ -360,22 +654,7 @@ const ENVS_SHAPE = z.object({
     ORB_API_KEY: z.string().optional(),
     ORB_WEBHOOKS_SECRET: z.string().optional(),
     ORB_MAX_RETRIES: z.coerce.number().optional().default(3),
-    ORB_RETRY_MAX_ATTEMPTS: z.coerce.number().optional().default(3),
-    ORB_RETRY_INITIAL_DELAY_MS: z.coerce.number().optional().default(10_000),
-    BILLING_INGEST_BATCH_SIZE: z.coerce.number().optional().default(500),
-    BILLING_INGEST_BATCH_INTERVAL_MS: z.coerce.number().optional().default(5_000),
-    BILLING_INGEST_MAX_QUEUE_SIZE: z.coerce.number().optional().default(100_000),
-    BILLING_INGEST_MAX_RETRY: z.coerce.number().optional().default(3),
     BILLING_EVENTS_S3_BUCKET: z.string().optional(),
-    BILLING_EVENTS_S3_WRITER_ROLE_ARN: z.string().optional(),
-    // Temporary. ISO 8601 timestamp at which the S3-fed pipeline becomes
-    // authoritative for billing. Before this instant, S3 events ship as
-    // "<name>_s3" shadow and HTTP events ship canonical (unsuffixed). At
-    // and after this instant, the two swap roles — HTTP events pick up
-    // the "_http" suffix and S3 events become canonical. Unset (or set
-    // to a future date) to defer or roll back the cutover. Remove once
-    // the HTTP emission path is retired.
-    BILLING_EVENTS_CUTOVER_AT: z.string().datetime().optional(),
     BILLING_EVENTS_S3_REGION: z.string().optional().default('us-west-2'),
     // DLQ bucket Orb writes to when it can't ingest a billing event. Watched by the
     // metering DLQ monitor cron (CRON_BILLING_EVENTS_S3_DLQ_MONITOR_MINUTE).
@@ -383,6 +662,7 @@ const ENVS_SHAPE = z.object({
 
     // ClickHouse
     CLICKHOUSE_URL: z.string().optional(),
+    CLICKHOUSE_MIRROR_URL: z.string().optional(),
     CLICKHOUSE_USAGE_INGEST_BATCH_SIZE: z.coerce.number().optional().default(10_000),
     CLICKHOUSE_USAGE_INGEST_BATCH_INTERVAL_MS: z.coerce.number().optional().default(5_000),
     CLICKHOUSE_USAGE_INGEST_MAX_QUEUE_SIZE: z.coerce.number().optional().default(500_000),
@@ -402,15 +682,43 @@ const ENVS_SHAPE = z.object({
     AWS_REGION: z.string().optional(),
     AWS_BUCKET_NAME: z.string().optional(),
     AWS_ACCESS_KEY_ID: z.string().optional(),
+    AWS_SECRET_ACCESS_KEY: z.string().optional(),
 
     AWS_INTEGRATIONS_ACCESS_KEY_ID: z.string().optional(),
     AWS_INTEGRATIONS_SECRET_ACCESS_KEY: z.string().optional(),
     AWS_INTEGRATIONS_REGION: z.string().optional(),
     AWS_INTEGRATIONS_BUCKET_NAME: z.string().optional(),
 
+    // Optional separate S3 bucket for integration templates (templates-zero/). Unset: templates are read from the integrations bucket.
+    AWS_TEMPLATES_BUCKET_NAME: z.string().trim().min(1).optional(),
+    AWS_TEMPLATES_REGION: z.string().trim().min(1).optional(),
+
+    // Catalog (packages/shared/catalog.json): how many providers' definitions stay in memory, by count and by total
+    // size of their (pretty-printed) files. Parsed, a provider takes ~0.8x its file size, so 150 MiB ≈ 115 MiB of heap.
+    NANGO_CATALOG_CACHE_MAX_PROVIDERS: z.coerce.number().int().positive().optional().default(200),
+    NANGO_CATALOG_CACHE_MAX_BYTES: z.coerce
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .default(150 * 1024 * 1024),
+
+    GCS_INTEGRATIONS_BUCKET_NAME: z.string().optional(),
+
+    AZURE_INTEGRATIONS_ACCOUNT_NAME: z.string().optional(),
+    AZURE_INTEGRATIONS_CONTAINER_NAME: z.string().optional(),
+    AZURE_INTEGRATIONS_ACCOUNT_KEY: z.string().optional(),
+    OBJECT_STORE_DELETE_CONCURRENCY: z.coerce.number().int().min(1).optional().default(16),
+
     // BQ
     GOOGLE_APPLICATION_CREDENTIALS: z.string().optional(),
     FLAG_AUTH_ROLES_ENABLED: z.stringbool().optional().default(false),
+    FLAG_AUDIT_TRAIL_ENABLED: z.stringbool().optional().default(false),
+    FLAG_AUDIT_TRAIL_DATA_PLANE_SCOPES: auditTrailDataPlaneScopesSchema,
+    FLAG_HOSTED_TELEMETRY_ENABLED: z.stringbool().optional().default(true),
+    FLAG_HOSTED_TELEMETRY_UPLOAD_ENABLED: z.stringbool().optional().default(false),
+    FLAG_HOSTED_TELEMETRY_CONNECTIONS_ENABLED: z.stringbool().optional().default(true),
+    FLAG_HOSTED_TELEMETRY_BILLABLE_CONNECTIONS_ENABLED: z.stringbool().optional().default(true),
     FLAG_BIG_QUERY_EXPORT_ENABLED: z.stringbool().optional().default(false),
 
     // Datadog
@@ -420,12 +728,13 @@ const ENVS_SHAPE = z.object({
     DD_API_KEY_SECRET_ARN: z.string().optional(),
 
     // Elasticsearch / OpenSearch (logs)
-    NANGO_LOGS_PROVIDER: z.enum(['elasticsearch', 'opensearch']).optional().default('elasticsearch'),
+    NANGO_LOGS_PROVIDER: z.enum(['elasticsearch', 'opensearch', 'ec-serverless']).optional().default('elasticsearch'),
     NANGO_LOGS_ES_URL: z.url().optional(),
     NANGO_LOGS_ES_REQUEST_TIMEOUT_MS: z.coerce.number().optional().default(5000),
     NANGO_LOGS_ES_MAX_RETRIES: z.coerce.number().optional().default(1),
     NANGO_LOGS_ES_USER: z.string().optional(),
     NANGO_LOGS_ES_PWD: z.string().optional(),
+    NANGO_LOGS_ES_API_KEY: z.string().optional(),
     NANGO_LOGS_ENABLED: z.stringbool().optional().default(false),
     NANGO_LOGS_ES_PREFIX: z.string().optional(),
     NANGO_LOGS_ES_INDEX_OPERATIONS: z.string().optional(),
@@ -433,6 +742,7 @@ const ENVS_SHAPE = z.object({
     NANGO_LOGS_ES_SHARD_PER_DAY_OPERATIONS: z.coerce.number().optional().default(1),
     NANGO_LOGS_ES_SHARD_PER_DAY_MESSAGES: z.coerce.number().optional().default(1),
     NANGO_LOGS_ES_WARM_MIN_AGE: z.string().optional().default('48h'),
+    NANGO_LOGS_ES_RETENTION_DAYS: z.coerce.number().int().positive().optional().default(15),
     NANGO_LOGS_CIRCUIT_BREAKER_FAILURE_THRESHOLD: z.coerce.number().optional().default(3),
     NANGO_LOGS_CIRCUIT_BREAKER_RECOVERY_THRESHOLD: z.coerce.number().optional().default(1),
     NANGO_LOGS_CIRCUIT_BREAKER_HEALTHCHECK_INTERVAL_MS: z.coerce.number().optional().default(3000),
@@ -442,6 +752,16 @@ const ENVS_SHAPE = z.object({
 
     // Logodev
     PUBLIC_LOGODEV_KEY: z.string().optional(),
+
+    // Email
+    // Picks the email provider explicitly. Left unset, the provider is inferred from which of
+    // MAILGUN_API_KEY, SMTP_URL and EMAIL_HTTP_URL is set, so existing deployments keep working.
+    EMAIL_PROVIDER: z.enum(EMAIL_PROVIDERS).optional(),
+
+    // AWS SES (EMAIL_PROVIDER=ses). Region comes from AWS_REGION, credentials from the default AWS credential chain.
+    EMAIL_SES_FROM: z.string().optional(), // sender address; must be a verified SES identity
+    EMAIL_SES_CONFIGURATION_SET: z.string().optional(),
+    EMAIL_SES_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(10_000), // whole send, retries included
 
     // Mailgun
     MAILGUN_API_KEY: z.string().optional(),
@@ -507,9 +827,24 @@ const ENVS_SHAPE = z.object({
     // KMS-wrapped alternative to NANGO_ENCRYPTION_KEY (mutually exclusive, enforced at DEK load).
     NANGO_ENCRYPTION_KEY_WRAPPED: z.string().optional(),
     NANGO_KMS_KEY_ARN: z.string().optional(),
+    NANGO_GCP_KMS_KEY_NAME: z.string().optional(), // GCP-KMS alternative wrapping-key identifier
+    NANGO_AZURE_KMS_KEY_ID: z.string().optional(), // Azure Key Vault alternative: versioned key identifier
     NANGO_DB_SCHEMA: z.string().optional().default('nango'),
     NANGO_DB_ADDITIONAL_SCHEMAS: z.string().optional(),
     NANGO_DB_APPLICATION_NAME: z.string().optional().default('[unknown]'),
+
+    // Optional website-to-signup ad context.
+    SIGNUP_AD_CONTEXT_ENABLED: z.stringbool().optional().default(false),
+    SIGNUP_AD_CONTEXT_COOKIE_NAME: z
+        .string()
+        .optional()
+        .transform(presentEnv)
+        .pipe(
+            z
+                .string()
+                .regex(/^[A-Za-z0-9_]{1,64}$/)
+                .optional()
+        ),
 
     // PostHog
     PUBLIC_POSTHOG_KEY: z.string().optional(),
@@ -585,8 +920,47 @@ const ENVS_SHAPE = z.object({
     PLAIN_APP_ID: z.string().optional(),
     PLAIN_HMAC_SECRET: z.string().optional(),
 
+    // Agent session tool results over the inline size are stored as records and returned as a reference. Results over the stored size are returned in full.
+    AGENT_SESSION_RESULT_INLINE_MAX_BYTES: z.coerce
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .default(16 * 1024),
+    AGENT_SESSION_RESULT_STORED_MAX_BYTES: z.coerce
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .default(2 * 1024 * 1024),
+
+    NANGO_AGENT_PLAYGROUND_MODEL: z.string().optional().default('gpt-6-luna'),
+    // Without it the Agent Playground answers from a mock model.
+    OPENAI_API_KEY: z.string().optional(),
+
     // Internal API
     NANGO_INTERNAL_API_KEY: z.string().optional(),
+
+    // Internal service auth (orchestrator / jobs). All optional so a default image is a no-op.
+    NANGO_INTERNAL_AUTH_TOKEN: z.string().optional(),
+    NANGO_INTERNAL_AUTH_SIGNING_KEY: z.string().optional(),
+    NANGO_INTERNAL_AUTH_RUNNER_NODE_TOKEN: z.string().optional(),
+    NANGO_INTERNAL_AUTH_RUNNER_PUBLIC_KEY: z.string().optional(),
+    NANGO_INTERNAL_AUTH_REQUIRED: z
+        .stringbool({ truthy: ['true'], falsy: ['false'] })
+        .optional()
+        .default(false),
+    // Jobs drops secretKey from the runner payload only after this is set. Default keeps the secret.
+    NANGO_INTERNAL_AUTH_OMIT_SECRET_KEY: z
+        .stringbool({ truthy: ['true'], falsy: ['false'] })
+        .optional()
+        .default(false),
+    NANGO_INTERNAL_AUTH_JOBS_KEY_ID: z.string().optional(),
+    NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY: z.string().optional(),
+    NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: internalAuthPublicKeysSchema('NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS'),
+    NANGO_INTERNAL_AUTH_SERVER_KEY_ID: z.string().optional(),
+    NANGO_INTERNAL_AUTH_SERVER_PRIVATE_KEY: z.string().optional(),
+    NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS: internalAuthPublicKeysSchema('NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS'),
 
     // LIMITS
     MAX_SYNCS_PER_CONNECTION: z.coerce.number().optional().default(100),
@@ -595,8 +969,40 @@ const ENVS_SHAPE = z.object({
     DEPLOY_BATCH_SIZE: z.coerce.number().int().positive().optional().default(5),
     DEPLOY_LOCK_TTL_MS: z.coerce.number().int().positive().optional().default(600_000),
 
+    // Hosted telemetry
+    // Postgres storage for hosted telemetry on self-hosted and BYOC installations.
+    NANGO_HOSTED_TELEMETRY_POSTGRES_DATABASE_URL: z.url().optional(),
+    NANGO_HOSTED_TELEMETRY_POSTGRES_POOL_MAX: z.coerce.number().int().positive().optional().default(5),
+    NANGO_HOSTED_TELEMETRY_POSTGRES_SSL: z.stringbool().optional().default(false),
+    // Floored so a configuration mistake cannot drop the data an invoice depends on: a full quarter.
+    NANGO_HOSTED_TELEMETRY_POSTGRES_RETENTION_DAYS: z.coerce.number().int().min(90).optional().default(90),
+    NANGO_HOSTED_TELEMETRY_POSTGRES_PARTITION_INTERVAL_MS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .max(6 * 3600 * 1000) // capped so tomorrow's partition is always created before midnight reaches it
+        .default(1 * 3600 * 1000),
+    // Sending the stored telemetry to Nango.
+    NANGO_INSTALLATION_PRIVATE_KEY: z.string().optional(),
+    NANGO_INSTALLATIONS_API_URL: z.url().optional(),
+    // We only upload the most recent days. Older data has to be requested manually.
+    NANGO_HOSTED_TELEMETRY_UPLOAD_BACKFILL_DAYS: z.coerce.number().int().positive().optional().default(30),
+    // Internal auth key used for the manual export endpoint.
+    NANGO_HOSTED_TELEMETRY_MANUAL_EXPORT_KEY: z.string().optional(),
+
     // Audit
     NANGO_AUDIT_TRANSPORT: z.enum(['direct', 'pubsub']).optional().default('direct'),
+    // The following are only considered in local, self-hosted and BYOC deployments that configure
+    // Postgres storage for the audit trail. The URL can point to the main database.
+    NANGO_AUDIT_POSTGRES_DATABASE_URL: z.url().optional(),
+    NANGO_AUDIT_POSTGRES_POOL_MAX: z.coerce.number().optional().default(5),
+    NANGO_AUDIT_POSTGRES_SSL: z.stringbool().optional().default(false),
+    NANGO_AUDIT_POSTGRES_RETENTION_DAYS: z.coerce.number().int().positive().optional().default(365),
+    NANGO_AUDIT_POSTGRES_PARTITION_INTERVAL_MS: z.coerce
+        .number()
+        .positive()
+        .max(6 * 3600 * 1000) // capped so tomorrow's partition is always created before midnight reaches it
+        .default(1 * 3600 * 1000),
     // .int() because these go straight into SQS request fields, which reject a fractional value outright.
     // One poll loop on purpose. Long polling returns as soon as a single message is available, so a batch
     // only grows while an insert is in flight — extra loops would be parked in ReceiveMessage and take those
@@ -605,9 +1011,12 @@ const ENVS_SHAPE = z.object({
     NANGO_AUDIT_CONSUMER_MAX_MESSAGES: z.coerce.number().int().min(1).max(10).optional().default(10),
     NANGO_AUDIT_CONSUMER_WAIT_TIME_SECONDS: z.coerce.number().int().min(0).max(20).optional().default(20),
     NANGO_AUDIT_CONSUMER_VISIBILITY_TIMEOUT_SECONDS: z.coerce.number().int().min(10).max(43200).optional().default(30),
+    NANGO_AUDIT_CONSUMER_BATCH_MAX_EVENTS: z.coerce.number().int().min(1).max(1000).optional().default(100),
+    NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS: z.coerce.number().int().min(0).optional().default(5000),
 
     // PubSub
     NANGO_PUBSUB_TRANSPORT: z.enum(['activemq', 'sns-sqs', 'migration', 'none']).optional().default('none'),
+    NANGO_PUBSUB_SNS_PUBLISH_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).optional().default(6),
     NANGO_PUBSUB_SNS_SQS_MAX_MESSAGES: z.coerce.number().min(1).max(10).optional().default(10),
     NANGO_PUBSUB_SNS_SQS_WAIT_TIME_SECONDS: z.coerce.number().min(0).max(20).optional().default(20),
     NANGO_PUBSUB_SNS_SQS_VISIBILITY_TIMEOUT_SECONDS: z.coerce.number().min(0).max(43200).optional().default(30),
@@ -670,7 +1079,8 @@ const ENVS_SHAPE = z.object({
 
     // Lambda
     LAMBDA_KEEP_WARM_ENABLED: z.stringbool().optional().default(false),
-    LAMBDA_KEEP_WARM_ACCOUNT_AGE_MS: z.coerce.number().default(24 * 60 * 60 * 1000),
+    LAMBDA_KEEP_WARM_ACCOUNT_AGE_MS: z.coerce.number().default(14 * 24 * 60 * 60 * 1000),
+    LAMBDA_KEEP_WARM_EXECUTION_WINDOW_MS: z.coerce.number().default(14 * 24 * 60 * 60 * 1000),
     LAMBDA_KEEP_WARM_SUBSCRIBE_CONCURRENCY: z.coerce.number().min(1).max(10).optional().default(1),
     LAMBDA_DEFAULT_TIMEOUT_BILLING_SECS: z.coerce.number().optional().default(10),
     LAMBDA_ENABLED: z.stringbool().optional().default(false),
@@ -757,15 +1167,14 @@ const ENVS_SHAPE = z.object({
     NANGO_TASK_DISPATCH_PUBLISH_BATCH_SIZE: z.coerce.number().min(1).max(10).optional().default(10),
     NANGO_TASK_DISPATCH_PUBLISH_CONCURRENCY: z.coerce.number().min(1).optional().default(10),
     NANGO_TASK_DISPATCH_MAX_AGE_SECONDS: z.coerce.number().min(0).optional().default(7200),
+    NANGO_TASK_DISPATCH_RATE_LIMIT_THROTTLE_MAX_MS: z.coerce.number().min(0).optional().default(60_000),
+    NANGO_TASK_DISPATCH_DEFER_JITTER_RATIO: z.coerce.number().min(0).max(1).optional().default(0.2),
+    NANGO_TASK_DISPATCH_TASK_CAP_DEFER_MS: z.coerce.number().min(0).optional().default(15_000),
 
     // Sandboxes
-    SANDBOX_PROVIDER: z.enum(['e2b', 'docker', 'agentcore']).optional(),
+    SANDBOX_PROVIDER: z.enum(['docker', 'agentcore']).optional(),
     AGENTCORE_RUNTIME_ARN: z.string().min(1).optional(),
     AGENTCORE_RUNTIME_QUALIFIER: z.string().min(1).default('DEFAULT'),
-    E2B_API_KEY: z.string().optional(),
-    E2B_SANDBOX_COMPILER_TEMPLATE: z.string().min(1).default('blank-workspace:staging'),
-    E2B_SANDBOX_METRICS_POLL_INTERVAL_MS: z.coerce.number().int().nonnegative().default(60_000),
-    E2B_SANDBOX_METRICS_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
 
     // Internal mTLS. The client certificate presented on service-to-service calls; enforcement happens
     // outside the app (load balancer). Each asset is inline PEM, base64 PEM, or a file path via _FILE.
@@ -777,8 +1186,24 @@ const ENVS_SHAPE = z.object({
     NANGO_INTERNAL_TLS_CA_FILE: z.string().optional(),
     NANGO_INTERNAL_TLS_KEY_PASSPHRASE: z.string().optional(),
 
+    // Secret used to derive connect session browser-binding tokens (flag `connect-session-browser-binding`).
+    // Falls back to a key derived from the data encryption key when unset.
+    NANGO_CONNECT_SESSION_BINDING_SECRET: z.string().trim().min(32).optional(),
+    // Domain for the binding cookie the dashboard sets, when the dashboard and public API are on different hosts.
+    NANGO_CONNECT_SESSION_BINDING_COOKIE_DOMAIN: z
+        .string()
+        .trim()
+        .transform((value) => value || undefined)
+        .pipe(
+            z
+                .string()
+                .regex(/^\.?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i, 'must be a bare domain, like example.com')
+                .optional()
+        )
+        .optional(),
+
     // Feature Flags
-    NANGO_FLAG_PROVIDER: z.enum(['noop', 'unleash']).optional().default('noop'),
+    NANGO_FLAG_PROVIDER: z.enum(['noop', 'unleash', 'env']).optional().default('noop'),
     NANGO_UNLEASH_URL: z.url().optional(),
     NANGO_UNLEASH_API_TOKEN: z.string().optional(),
     NANGO_UNLEASH_APP_NAME: z.string().optional().default('nango'),
@@ -790,21 +1215,192 @@ const ENVS_SHAPE = z.object({
     NANGO_CLOUD: z.stringbool().optional().default(false),
     NANGO_ENTERPRISE: z.stringbool().optional().default(false),
     NANGO_TELEMETRY_SDK: z.stringbool().optional().default(false),
+    // Deprecated: use NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS={"providerConfigKey": true}
+    NANGO_METRICS_INCLUDE_PROVIDER_CONFIG_KEY: z.stringbool().optional().default(false),
+    NANGO_METRICS_HIGH_CARDINALITY_DIMENSIONS: highCardinalityDimensionsSchema,
     NANGO_ADMIN_KEY: z.string().optional(),
     NANGO_INTEGRATIONS_FULL_PATH: z.string().optional(),
     LOG_LEVEL: z.enum(['info', 'debug', 'warn', 'error']).optional().default('info')
 });
 
+/** SPKI prefix length for an Ed25519 public key (RFC 8410). The raw key is the remaining 32 bytes. */
+const ED25519_SPKI_PREFIX_LEN = 12;
+
+/** Env files often store PEM with escaped newlines. */
+export function normalizePem(value: string): string {
+    const trimmed = value.trim();
+    return trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
+}
+
+function presentEnv(value: string | undefined): string | undefined {
+    const trimmed = value?.trim();
+    return trimmed ? trimmed : undefined;
+}
+
+function ed25519RawPublicKey(privatePem: string): string | null {
+    try {
+        const privateKey = createPrivateKey(privatePem);
+        if (privateKey.asymmetricKeyType !== 'ed25519') {
+            return null;
+        }
+        const spki = Buffer.from(createPublicKey(privateKey).export({ type: 'spki', format: 'der' }));
+        return spki.subarray(ED25519_SPKI_PREFIX_LEN).toString('base64url');
+    } catch {
+        return null;
+    }
+}
+
+function checkInternalAuthKeyPair(
+    value: object,
+    push: (issue: { code: 'custom'; message: string; path: string[]; input: unknown }) => void,
+    names: { privateName: string; keyIdName: string; publicName: string }
+): void {
+    const record = value as Record<string, unknown>;
+    const privateRaw = record[names.privateName];
+    const keyIdRaw = record[names.keyIdName];
+    const publicRaw = record[names.publicName];
+    const privateKey = presentEnv(typeof privateRaw === 'string' ? privateRaw : undefined);
+    const keyId = presentEnv(typeof keyIdRaw === 'string' ? keyIdRaw : undefined);
+    const publicKeys = Array.isArray(publicRaw) ? (publicRaw as InternalAuthPublicKey[]) : undefined;
+
+    if (!privateKey) {
+        return;
+    }
+
+    if (!privateKey.includes('BEGIN PRIVATE KEY') || !ed25519RawPublicKey(normalizePem(privateKey))) {
+        push({
+            code: 'custom',
+            message: `${names.privateName} must be an unencrypted Ed25519 PKCS8 PEM`,
+            path: [names.privateName],
+            input: privateRaw
+        });
+    }
+
+    if (!keyId) {
+        push({
+            code: 'custom',
+            message: `${names.keyIdName} is required when ${names.privateName} is set`,
+            path: [names.keyIdName],
+            input: keyIdRaw
+        });
+        return;
+    }
+
+    if (!publicKeys) {
+        return;
+    }
+
+    const match = publicKeys.find((entry) => entry.kid === keyId);
+    if (!match) {
+        push({
+            code: 'custom',
+            message: `${names.publicName} must include ${keyId} when ${names.privateName} is set`,
+            path: [names.publicName],
+            input: publicRaw
+        });
+        return;
+    }
+
+    const raw = ed25519RawPublicKey(normalizePem(privateKey));
+    if (raw && match.publicKey !== raw) {
+        push({
+            code: 'custom',
+            message: `${names.publicName} entry ${keyId} does not match ${names.privateName}`,
+            path: [names.publicName],
+            input: publicRaw
+        });
+    }
+}
+
+/**
+ * Env vars each email provider needs. Providers marked `inferred` are picked, in EMAIL_PROVIDERS
+ * order, when EMAIL_PROVIDER is unset and their required vars are present. SES is never inferred:
+ * AWS_REGION is set on most AWS deployments and must not silently switch their provider.
+ * EMAIL_HTTP_BODY is not listed for http: its own check requires it whenever EMAIL_HTTP_URL is set.
+ */
+export const EMAIL_PROVIDER_ENVS = {
+    mailgun: { required: ['MAILGUN_API_KEY'], inferred: true },
+    smtp: { required: ['SMTP_URL'], inferred: true },
+    ses: { required: ['AWS_REGION', 'EMAIL_SES_FROM'], inferred: false },
+    http: { required: ['EMAIL_HTTP_URL'], inferred: true },
+    none: { required: [], inferred: false }
+} as const satisfies Record<EmailProviderName, { required: readonly (keyof z.infer<typeof ENVS_SHAPE>)[]; inferred: boolean }>;
+
+export type EmailProviderRequiredEnv = (typeof EMAIL_PROVIDER_ENVS)[EmailProviderName]['required'][number];
+
 export const ENVS = ENVS_SHAPE.check((ctx) => {
+    if (ctx.value.SIGNUP_AD_CONTEXT_ENABLED && !ctx.value.SIGNUP_AD_CONTEXT_COOKIE_NAME) {
+        ctx.issues.push({
+            code: 'custom',
+            message: 'SIGNUP_AD_CONTEXT_COOKIE_NAME is required when SIGNUP_AD_CONTEXT_ENABLED is true',
+            path: ['SIGNUP_AD_CONTEXT_COOKIE_NAME'],
+            input: ctx.value.SIGNUP_AD_CONTEXT_COOKIE_NAME
+        });
+    }
+
     // EMAIL_HTTP_URL on its own selects the HTTP email provider, which cannot send without a body
     // template. Fail here so a half-configured provider surfaces at startup instead of on the
-    // first email, and keep the error pointed at the var that is actually missing.
-    if (ctx.value.EMAIL_HTTP_URL && ctx.value.EMAIL_HTTP_BODY === undefined) {
+    // first email, and keep the error pointed at the var that is actually missing. Skipped when
+    // EMAIL_PROVIDER picks another provider, since the HTTP settings are then unused.
+    const httpProviderInUse = ctx.value.EMAIL_PROVIDER === undefined || ctx.value.EMAIL_PROVIDER === 'http';
+    if (httpProviderInUse && ctx.value.EMAIL_HTTP_URL && ctx.value.EMAIL_HTTP_BODY === undefined) {
         ctx.issues.push({
             code: 'custom',
             message: 'EMAIL_HTTP_BODY is required when EMAIL_HTTP_URL is set',
             path: ['EMAIL_HTTP_BODY'],
             input: ctx.value.EMAIL_HTTP_BODY
+        });
+    }
+
+    // An explicitly chosen email provider must be fully configured, so a typo fails at startup
+    // rather than on a user's first signup email. Inferred providers are not checked here, to
+    // keep existing deployments booting exactly as before.
+    const requiredEmailEnvs: readonly EmailProviderRequiredEnv[] = ctx.value.EMAIL_PROVIDER ? EMAIL_PROVIDER_ENVS[ctx.value.EMAIL_PROVIDER].required : [];
+    for (const name of requiredEmailEnvs.filter((name) => !ctx.value[name])) {
+        ctx.issues.push({
+            code: 'custom',
+            message: `${name} is required when EMAIL_PROVIDER=${ctx.value.EMAIL_PROVIDER}`,
+            path: [name],
+            input: ctx.value[name]
+        });
+    }
+
+    // The oldest buffered audit event waits up to the batch window and then for the write, and must still be
+    // invisible when both are done. Half of what the write timeout leaves is kept for the delete.
+    const auditBatchWaitBudgetMs =
+        (ctx.value.NANGO_AUDIT_CONSUMER_VISIBILITY_TIMEOUT_SECONDS * 1000 * (1 - AUDIT_CONSUMER_WRITE_TIMEOUT_FRACTION_OF_VISIBILITY)) / 2;
+    if (ctx.value.NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS > auditBatchWaitBudgetMs) {
+        ctx.issues.push({
+            code: 'custom',
+            message: `NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS must be at most ${auditBatchWaitBudgetMs}ms with the current NANGO_AUDIT_CONSUMER_VISIBILITY_TIMEOUT_SECONDS`,
+            path: ['NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS'],
+            input: ctx.value.NANGO_AUDIT_CONSUMER_BATCH_MAX_WAIT_MS
+        });
+    }
+
+    const pushIssue = (issue: { code: 'custom'; message: string; path: string[]; input: unknown }) => {
+        ctx.issues.push(issue);
+    };
+    checkInternalAuthKeyPair(ctx.value, pushIssue, {
+        privateName: 'NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY',
+        keyIdName: 'NANGO_INTERNAL_AUTH_JOBS_KEY_ID',
+        publicName: 'NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS'
+    });
+    checkInternalAuthKeyPair(ctx.value, pushIssue, {
+        privateName: 'NANGO_INTERNAL_AUTH_SERVER_PRIVATE_KEY',
+        keyIdName: 'NANGO_INTERNAL_AUTH_SERVER_KEY_ID',
+        publicName: 'NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS'
+    });
+
+    const jobsKeys = ctx.value.NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS;
+    const serverKeys = ctx.value.NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS;
+    const jobsKids = new Set(jobsKeys.map((entry) => entry.kid));
+    if (serverKeys.some((entry) => jobsKids.has(entry.kid))) {
+        ctx.issues.push({
+            code: 'custom',
+            message: 'NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS reuses a kid from NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS',
+            path: ['NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS'],
+            input: ctx.value.NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS
         });
     }
 });

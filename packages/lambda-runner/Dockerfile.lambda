@@ -40,6 +40,7 @@ COPY packages/utils/package.json ./packages/utils/package.json
 COPY packages/webapp/package.json ./packages/webapp/package.json
 COPY packages/webhooks/package.json ./packages/webhooks/package.json
 COPY packages/fleet/package.json ./packages/fleet/package.json
+COPY packages/internal-auth/package.json ./packages/internal-auth/package.json
 COPY packages/providers/package.json ./packages/providers/package.json
 COPY packages/runner-sdk/package.json ./packages/runner-sdk/package.json
 COPY packages/billing/package.json ./packages/billing/package.json
@@ -77,12 +78,18 @@ RUN true \
 RUN true \
   && npm prune --omit=dev --omit=optional
 
-RUN npm install -g npm@11.10.1
-
 # ------------------
 # Final runtime image
 # ------------------
 FROM public.ecr.aws/lambda/nodejs:22-arm64
+
+# npm/npx/corepack ship with the Lambda Node image and are unused at runtime
+RUN rm -rf \
+      /var/lang/lib/node_modules/npm \
+      /var/lang/lib/node_modules/corepack \
+      /var/lang/bin/npm \
+      /var/lang/bin/npx \
+      /var/lang/bin/corepack
 
 # Do not use root to run the app
 # BUT it does not work with secret mount (could not find a solution yet)
@@ -97,7 +104,13 @@ COPY --from=public.ecr.aws/datadog/lambda-extension:89 /opt/. /opt/
 # Code
 # COPY --from=build --chown=node:node /app/tmp /app/nango
 COPY --from=build /app/tmp ${LAMBDA_TASK_ROOT}
+
+ARG git_hash
+
 ENV DD_LAMBDA_HANDLER="packages/lambda-runner/dist/index.handler"
+ENV DD_VERSION=$git_hash
+ENV DD_GIT_COMMIT_SHA=$git_hash
+ENV DD_GIT_REPOSITORY_URL=https://github.com/NangoHQ/nango
 RUN rm node_modules/datadog-lambda-js/dist/handler.js
 CMD ["node_modules/datadog-lambda-js/dist/handler.handler"]
 

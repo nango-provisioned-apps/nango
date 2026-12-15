@@ -4,20 +4,22 @@ import * as vm from 'node:vm';
 import * as url from 'url';
 
 import { isAxiosError } from 'axios';
-import * as botbuilder from 'botbuilder';
 import tracer from 'dd-trace';
 import * as soap from 'soap';
 import * as unzipper from 'unzipper';
 import * as zod from 'zod';
 
-import { ActionError, ExecutionError, SDKError } from '@nangohq/runner-sdk';
+import { ActionError, SDKError } from '@nangohq/runner-sdk/errors';
+import { ExecutionError } from '@nangohq/runner-sdk/host';
 import { Err, errorToObject, isEnterprise, Ok, truncateJson } from '@nangohq/utils';
 
+import { botbuilder } from './botbuilder.js';
 import { PersistClient } from './clients/persist.js';
 import { logger } from './logger.js';
 import { MapLocks } from './sdk/locks.js';
 import { createFunctionFacade, instrumentSDK, NangoActionRunner, NangoSyncRunner } from './sdk/sdk.js';
 import { createTelemetryRecorder } from './telemetry.js';
+import { compileTransform } from './transform.js';
 
 import type { Locks } from './sdk/locks.js';
 import type { CreateAnyResponse } from '@nangohq/runner-sdk';
@@ -28,8 +30,8 @@ interface ScriptExports {
     default: ((nango: NangoActionRunner | NangoSyncRunner, payload?: object) => Promise<unknown>) | CreateAnyResponse;
 }
 
-function formatStackTrace(stack: string | undefined, filename: string): string[] {
-    if (!stack) {
+function formatStackTrace(stack: unknown, filename: string): string[] {
+    if (typeof stack !== 'string' || !stack) {
         return [];
     }
     return stack
@@ -37,6 +39,101 @@ function formatStackTrace(stack: string | undefined, filename: string): string[]
         .filter((s, i) => i === 0 || s.includes(filename))
         .map((s) => s.trim())
         .slice(0, 10);
+}
+
+function assertOutputSizeAllowed(output: unknown, additionalMessage?: string): void {
+    if (!output || isEnterprise) {
+        return;
+    }
+
+    const outputSizeInBytes = Buffer.byteLength(JSON.stringify(output), 'utf8');
+    const maxSizeInBytes = 2 * 1024 * 1024; // 2MB
+    if (outputSizeInBytes > maxSizeInBytes) {
+        throw new Error(
+            `Output size is too large: ${outputSizeInBytes} bytes. Maximum allowed size is ${maxSizeInBytes} bytes (2MB).${additionalMessage ? ` ${additionalMessage}` : ''}`
+        );
+    }
+}
+
+function loadModule({ code, filename }: { code: string; filename: string }): ScriptExports {
+    const wrappedCode = `(function() { var module = { exports: {} }; var exports = module.exports; ${code}
+        return module.exports;
+    })();
+    `;
+    const sandbox: vm.Context = {
+        // disable console in the sandboxed code
+        constructor: undefined,
+        console: new Proxy(
+            {},
+            {
+                get: () => () => {} // Returns no-op function for any console method
+            }
+        ),
+        require: (moduleName: string) => {
+            switch (moduleName) {
+                case 'url':
+                case 'node:url':
+                    return url;
+                case 'crypto':
+                case 'node:crypto':
+                    return crypto;
+                case 'zod':
+                    return zod;
+                case 'botbuilder':
+                    return botbuilder;
+                case 'soap':
+                    return soap;
+                case 'unzipper':
+                    return unzipper;
+                default:
+                    throw new Error(`Module '${moduleName}' is not allowed`);
+            }
+        },
+        Buffer,
+        setTimeout,
+        Error,
+        URL,
+        URLSearchParams
+    };
+    Object.setPrototypeOf(sandbox, null);
+
+    const context = vm.createContext(sandbox, {
+        codeGeneration: {
+            strings: false,
+            wasm: false
+        }
+    });
+    return new vm.Script(wrappedCode, { filename }).runInContext(context) as ScriptExports;
+}
+
+class AgentSessionResultNotFoundError extends SDKError {
+    code = 'agent_session_result_not_found';
+}
+
+async function loadAgentSessionResult({
+    persistClient,
+    nangoProps,
+    sessionId,
+    recordId
+}: {
+    persistClient: PersistClient;
+    nangoProps: NangoProps;
+    sessionId: string;
+    recordId: string;
+}): Promise<unknown> {
+    const res = await persistClient.getAgentSessionResult({
+        environmentId: nangoProps.environmentId,
+        nangoConnectionId: nangoProps.nangoConnectionId,
+        sessionId,
+        recordId
+    });
+    if (res.isErr()) {
+        throw res.error;
+    }
+    if (!res.value.record) {
+        throw new AgentSessionResultNotFoundError({ message: 'The stored result was not found. It may have been deleted with its session.' });
+    }
+    return res.value.record['data'];
 }
 
 export async function exec({
@@ -52,7 +149,7 @@ export async function exec({
     abortController?: AbortController;
     locks?: Locks;
 }): Promise<Result<RunnerOutput, ExecutionError>> {
-    const persistClient = new PersistClient({ secretKey: nangoProps.secretKey });
+    const persistClient = new PersistClient(nangoProps);
     const telemetryRecorder = createTelemetryRecorder({
         environmentId: nangoProps.environmentId,
         exportRunnerTelemetry: nangoProps.runnerFlags.exportRunnerTelemetry,
@@ -65,6 +162,7 @@ export async function exec({
                 return new NangoSyncRunner(nangoProps, { persistClient, telemetryRecorder, locks });
             case 'action':
             case 'on-event':
+            case 'function':
                 return new NangoActionRunner(nangoProps, { persistClient, telemetryRecorder, locks });
         }
     })();
@@ -72,11 +170,6 @@ export async function exec({
     nango.abortSignal = abortController.signal;
 
     const functionNango = createFunctionFacade(nango);
-
-    const wrappedCode = `(function() { var module = { exports: {} }; var exports = module.exports; ${code}
-        return module.exports;
-    })();
-    `;
 
     const filename = `${nangoProps.syncConfig.sync_name}-${nangoProps.providerConfigKey}.cjs`;
 
@@ -88,51 +181,13 @@ export async function exec({
             .setTag('syncId', nangoProps.syncId);
 
         try {
-            const script = new vm.Script(wrappedCode, {
-                filename
-            });
-            const sandbox: vm.Context = {
-                // disable console in the sandboxed code
-                constructor: undefined,
-                console: new Proxy(
-                    {},
-                    {
-                        get: () => () => {} // Returns no-op function for any console method
-                    }
-                ),
-                require: (moduleName: string) => {
-                    switch (moduleName) {
-                        case 'url':
-                            return url;
-                        case 'crypto':
-                            return crypto;
-                        case 'zod':
-                            return zod;
-                        case 'botbuilder':
-                            return botbuilder;
-                        case 'soap':
-                            return soap;
-                        case 'unzipper':
-                            return unzipper;
-                        default:
-                            throw new Error(`Module '${moduleName}' is not allowed`);
-                    }
-                },
-                Buffer,
-                setTimeout,
-                Error,
-                URL,
-                URLSearchParams
-            };
-            Object.setPrototypeOf(sandbox, null);
-
-            const context = vm.createContext(sandbox, {
-                codeGeneration: {
-                    strings: false,
-                    wasm: false
-                }
-            });
-            const scriptExports = script.runInContext(context) as ScriptExports;
+            if (nangoProps.execMode === 'transform' && nangoProps.scriptType !== 'function') {
+                throw new Error('Only a function can run in transform mode');
+            }
+            const scriptExports =
+                nangoProps.execMode === 'transform'
+                    ? { default: compileTransform({ code, filename, timeoutMs: nangoProps.lifecycle?.killAfterMs }) }
+                    : loadModule({ code, filename });
 
             const def = scriptExports.default;
             const isZeroYaml = typeof def === 'object';
@@ -141,7 +196,11 @@ export async function exec({
             if (!isZeroYaml && !isNangoYaml) {
                 throw new Error(`Invalid script exports`);
             }
-            if (isZeroYaml && (!nangoProps.syncConfig.sdk_version || !nangoProps.syncConfig.sdk_version.includes('-zero'))) {
+            if (
+                isZeroYaml &&
+                nangoProps.scriptType !== 'function' &&
+                (!nangoProps.syncConfig.sdk_version || !nangoProps.syncConfig.sdk_version.includes('-zero'))
+            ) {
                 throw new Error(`Invalid script configuration`);
             }
 
@@ -177,6 +236,32 @@ export async function exec({
                 }
             }
 
+            // Function
+            if (nangoProps.scriptType === 'function') {
+                if (!isZeroYaml || def.type !== 'function') {
+                    throw new Error('Failed to load function');
+                }
+                if (!def.exec) {
+                    throw new Error('Missing exec function');
+                }
+
+                const session = nangoProps.agentSession;
+                const trigger = session?.input
+                    ? {
+                          ...codeParams,
+                          input: await loadAgentSessionResult({ persistClient, nangoProps, sessionId: session.id, recordId: session.input.recordId })
+                      }
+                    : codeParams;
+
+                const output = await def.exec(functionNango as any, trigger as any);
+                assertOutputSizeAllowed(output);
+                return Ok({
+                    output: output ?? null,
+                    telemetryBag: nango.telemetryBag,
+                    checkpoints: nango.getCheckpointRange()
+                });
+            }
+
             // Action
             if (nangoProps.scriptType === 'action') {
                 let inputParams = codeParams;
@@ -198,19 +283,7 @@ export async function exec({
                     output = await def(functionNango, inputParams);
                 }
 
-                if (output) {
-                    const stringifiedOutput = JSON.stringify(output);
-                    const outputSizeInBytes = Buffer.byteLength(stringifiedOutput, 'utf8');
-                    const maxSizeInBytes = 2 * 1024 * 1024; // 2MB
-
-                    if (!isEnterprise) {
-                        if (outputSizeInBytes > maxSizeInBytes) {
-                            throw new Error(
-                                `Output size is too large: ${outputSizeInBytes} bytes. Maximum allowed size is ${maxSizeInBytes} bytes (2MB). See the deprecation announcement: https://nango.dev/docs/updates/dev#august-22-2025`
-                            );
-                        }
-                    }
-                }
+                assertOutputSizeAllowed(output, 'See the deprecation announcement: https://nango.dev/docs/updates/changelog#august-22-2025');
 
                 return Ok({
                     output,

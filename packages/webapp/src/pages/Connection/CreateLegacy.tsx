@@ -1,20 +1,20 @@
 import { Prism } from '@mantine/prism';
-import { HelpCircle } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Helmet } from 'react-helmet';
 import { Link, useNavigate } from 'react-router-dom';
 import { useSearchParam } from 'react-use';
-import { useSWRConfig } from 'swr';
 
+import { FieldDescription, LinkButton, SecretInput } from '@nangohq/design-system';
 import Nango, { AuthError } from '@nangohq/frontend';
 
-import { SecretInput } from '@/components/patterns/SecretInput';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/Tooltip';
 import { ScopesInput } from '../../components/patterns/ScopesInput';
+import { getTokenPrismTheme } from '../../components/ui/prismTheme';
 import { useEnvironment } from '../../hooks/useEnvironment';
 import { useListIntegrations } from '../../hooks/useIntegration';
 import { useToast } from '../../hooks/useToast';
 import DashboardLayout from '../../layout/DashboardLayout';
+import { darkModeSelector, useThemeStore } from '../../lib/theme.js';
 import { useStore } from '../../store';
 import { track } from '../../utils/analytics';
 import { useGetHmacAPI } from '../../utils/api';
@@ -23,9 +23,13 @@ import { globalEnv } from '../../utils/env';
 
 import type { ApiIntegrationList, AuthModeType } from '@nangohq/types';
 
+const AUTHORIZATION_PARAMS_DESCRIPTION =
+    'Query parameters added to the authorization URL for this connection, as a JSON object — e.g. { "key": "value" }. Most integrations don\'t need this.';
+
 export const ConnectionCreateLegacy: React.FC = () => {
-    const { mutate } = useSWRConfig();
+    const queryClient = useQueryClient();
     const env = useStore((state) => state.env);
+    const darkMode = useThemeStore(darkModeSelector);
 
     const { data: integrationsData } = useListIntegrations(env);
     const integrations = integrationsData?.data;
@@ -247,8 +251,8 @@ export const ConnectionCreateLegacy: React.FC = () => {
         getConnection
             .then(() => {
                 toast({ variant: 'success', title: 'Connection created!' });
-                track('web:connection_created:legacy', { provider: integration?.provider || 'unknown' });
-                void mutate((key) => typeof key === 'string' && key.startsWith('/api/v1/connections'), undefined);
+                track('connections:connection_create', { provider: integration?.provider || 'unknown', is_legacy_flow: true, is_success: true });
+                void queryClient.invalidateQueries({ queryKey: ['connections'] });
                 navigate(`/${env}/connections`, { replace: true });
             })
             .catch((err: unknown) => {
@@ -615,7 +619,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
     };
 
     return (
-        <DashboardLayout>
+        <DashboardLayout width="wide">
             <Helmet>
                 <title>Create Connection - Nango</title>
             </Helmet>
@@ -635,7 +639,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         <select
                                             id="integration_unique_key"
                                             name="integration_unique_key"
-                                            className="border-border-default bg-surface-input text-text-secondary focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-disabled shadow-xs focus:outline-hidden"
+                                            className="border-border-default bg-surface-input text-text-secondary focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-placeholder shadow-xs focus:outline-hidden"
                                             onChange={handleIntegrationUniqueKeyChange}
                                             defaultValue={integration?.unique_key}
                                         >
@@ -650,12 +654,6 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         <label htmlFor="connection_id" className="text-text-secondary block text-sm font-semibold">
                                             Connection ID
                                         </label>
-                                        <Tooltip>
-                                            <TooltipTrigger className="inline-flex cursor-help border-0 bg-transparent p-0">
-                                                <HelpCircle className="h-5 ml-1 text-text-muted" />
-                                            </TooltipTrigger>
-                                            <TooltipContent>{`The ID you will use to retrieve the connection (most often the user ID).`}</TooltipContent>
-                                        </Tooltip>
                                     </div>
                                     <div className="mt-1">
                                         <input
@@ -665,10 +663,13 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                             defaultValue={connectionId}
                                             autoComplete="new-password"
                                             required
-                                            className="border-border-default bg-surface-input text-text-secondary focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-disabled shadow-xs focus:outline-hidden"
+                                            className="border-border-default bg-surface-input text-text-secondary focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-placeholder shadow-xs focus:outline-hidden"
                                             onChange={handleConnectionIdChange}
                                         />
                                     </div>
+                                    <FieldDescription className="mt-1">
+                                        The ID you will use to retrieve the connection, most often the user ID.
+                                    </FieldDescription>
                                 </div>
                             </div>
                             {integration?.provider === 'slack' && (
@@ -699,7 +700,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         <div className="flex text-text-strong mt-1 items-center">
                                             <div className="w-full relative">
                                                 <SecretInput
-                                                    copy={true}
+                                                    editable
                                                     id="oauth_client_id"
                                                     name="oauth_client_id"
                                                     placeholder="Find the Client ID on the developer portal of the external API provider."
@@ -715,7 +716,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         </div>
                                         <div className="mt-1">
                                             <SecretInput
-                                                copy={true}
+                                                editable
                                                 id="client_secret"
                                                 name="client_secret"
                                                 autoComplete="one-time-code"
@@ -751,7 +752,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         </div>
                                         <div className="mt-1">
                                             <SecretInput
-                                                copy={true}
+                                                editable
                                                 id="client_certificate"
                                                 name="client_certificate"
                                                 placeholder="Paste the full PEM-encoded client certificate"
@@ -767,7 +768,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         </div>
                                         <div className="mt-1">
                                             <SecretInput
-                                                copy={true}
+                                                editable
                                                 id="client_private_key"
                                                 name="client_private_key"
                                                 placeholder="Paste the full PEM-encoded private key"
@@ -789,7 +790,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                     </div>
                                     <div className="mt-1">
                                         <SecretInput
-                                            copy={true}
+                                            editable
                                             id="oauth_client_id"
                                             name="oauth_client_id"
                                             placeholder="OAuth Client ID Override"
@@ -799,7 +800,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                     </div>
                                     <div className="mt-8">
                                         <SecretInput
-                                            copy={true}
+                                            editable
                                             id="oauth_client_secret"
                                             name="oauth_client_secret"
                                             placeholder="OAuth Client Secret Override"
@@ -837,7 +838,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                     </div>
                                     <div className="mt-1">
                                         <SecretInput
-                                            copy={true}
+                                            editable
                                             id="token_id"
                                             name="token_id"
                                             placeholder="Token ID"
@@ -850,7 +851,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                             Token Secret
                                         </label>
                                         <SecretInput
-                                            copy={true}
+                                            editable
                                             id="token_secret"
                                             name="token_secret"
                                             placeholder="Token secret"
@@ -866,23 +867,6 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         <label htmlFor="extra_configuration" className="text-text-secondary block text-sm font-semibold">
                                             Extra Configuration: {paramName}
                                         </label>
-                                        <Tooltip>
-                                            <TooltipTrigger className="inline-flex cursor-help border-0 bg-transparent p-0">
-                                                <HelpCircle className="h-5 ml-1 text-text-muted" />
-                                            </TooltipTrigger>
-                                            <TooltipContent>
-                                                <span>Some integrations require extra configuration (cf. </span>
-                                                <a
-                                                    href="https://nango.dev/docs/guides/auth/customize-connect-ui#handle-apis-requiring-connection-specific-configuration-for-authorization"
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    className="text-text-link hover:text-text-link"
-                                                >
-                                                    docs
-                                                </a>
-                                                <span>).</span>
-                                            </TooltipContent>
-                                        </Tooltip>
                                     </div>
                                     <div className="mt-1">
                                         <input
@@ -891,10 +875,23 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                             type="text"
                                             required
                                             autoComplete="new-password"
-                                            className="border-border-default bg-surface-input text-text-secondary focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-disabled shadow-xs focus:outline-hidden"
+                                            className="border-border-default bg-surface-input text-text-secondary focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-placeholder shadow-xs focus:outline-hidden"
                                             onChange={handleConnectionConfigParamsChange}
                                         />
                                     </div>
+                                    <FieldDescription className="mt-1">
+                                        Some integrations require extra configuration — see{' '}
+                                        <LinkButton asChild size="sm">
+                                            <a
+                                                href="https://nango.dev/docs/guides/auth/customize-connect-ui#pass-connection-configuration"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                            >
+                                                connection-specific configuration
+                                            </a>
+                                        </LinkButton>
+                                        .
+                                    </FieldDescription>
                                 </div>
                             ))}
 
@@ -917,7 +914,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
 
                                             <div className="mt-1">
                                                 <SecretInput
-                                                    copy={true}
+                                                    editable
                                                     id="username"
                                                     name="username"
                                                     value={apiAuthUsername}
@@ -933,7 +930,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
 
                                             <div className="mt-1">
                                                 <SecretInput
-                                                    copy={true}
+                                                    editable
                                                     id="password"
                                                     name="password"
                                                     value={apiAuthPassword}
@@ -948,17 +945,11 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                                 <label htmlFor="connection_id" className="text-text-secondary block text-sm font-semibold">
                                                     API Key
                                                 </label>
-                                                <Tooltip>
-                                                    <TooltipTrigger className="inline-flex cursor-help border-0 bg-transparent p-0">
-                                                        <HelpCircle className="h-5 ml-1 text-text-muted" />
-                                                    </TooltipTrigger>
-                                                    <TooltipContent>{`The API key to authenticate requests`}</TooltipContent>
-                                                </Tooltip>
                                             </div>
 
                                             <div className="mt-1">
                                                 <SecretInput
-                                                    copy={true}
+                                                    editable
                                                     id="api_key"
                                                     name="api_key"
                                                     value={apiKey}
@@ -966,6 +957,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                                     required
                                                 />
                                             </div>
+                                            <FieldDescription className="mt-1">The API key used to authenticate requests.</FieldDescription>
                                         </div>
                                     )}
                                 </div>
@@ -980,7 +972,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                     </div>
                                     <div className="mt-1">
                                         <SecretInput
-                                            copy={true}
+                                            editable
                                             id="pat_name"
                                             name="pat_name"
                                             placeholder="Organization ID"
@@ -993,7 +985,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                             Dev Key
                                         </label>
                                         <SecretInput
-                                            copy={true}
+                                            editable
                                             id="dev_key"
                                             name="dev_key"
                                             placeholder="Dev Key"
@@ -1010,12 +1002,6 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         <label htmlFor="optional_authorization_params" className="text-text-secondary block text-sm font-semibold">
                                             Optional: Additional Authorization Params
                                         </label>
-                                        <Tooltip>
-                                            <TooltipTrigger className="inline-flex cursor-help border-0 bg-transparent p-0">
-                                                <HelpCircle className="h-5 ml-1 text-text-muted" />
-                                            </TooltipTrigger>
-                                            <TooltipContent>{`Add query parameters in the authorization URL, on a per-connection basis. Most integrations don't require this. This should be formatted as a JSON object, e.g. { "key" : "value" }. `}</TooltipContent>
-                                        </Tooltip>
                                     </div>
                                     <div className="mt-1">
                                         <input
@@ -1026,10 +1012,11 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                             defaultValue="{ }"
                                             className={`${authorizationParamsError ? 'border-border-danger' : 'border-border-default'}  ${
                                                 authorizationParamsError ? 'text-status-danger-text' : 'text-text-secondary'
-                                            } focus:ring-border-selected bg-surface-input block focus:border-border-selected w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-disabled shadow-xs focus:outline-hidden`}
+                                            } focus:ring-border-selected bg-surface-input block focus:border-border-selected w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-placeholder shadow-xs focus:outline-hidden`}
                                             onChange={handleAuthorizationParamsChange}
                                         />
                                     </div>
+                                    <FieldDescription className="mt-1">{AUTHORIZATION_PARAMS_DESCRIPTION}</FieldDescription>
                                 </div>
                             )}
 
@@ -1039,12 +1026,6 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                         <label htmlFor="optional_authorization_params" className="text-text-secondary block text-sm font-semibold">
                                             Optional: Additional Authorization Params
                                         </label>
-                                        <Tooltip>
-                                            <TooltipTrigger className="inline-flex cursor-help border-0 bg-transparent p-0">
-                                                <HelpCircle className="h-5 ml-1 text-text-muted" />
-                                            </TooltipTrigger>
-                                            <TooltipContent>{`Add query parameters in the authorization URL, on a per-connection basis. Most integrations don't require this. This should be formatted as a JSON object, e.g. { "key" : "value" }. `}</TooltipContent>
-                                        </Tooltip>
                                     </div>
                                     <div className="mt-1">
                                         <input
@@ -1055,10 +1036,11 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                             defaultValue="{ }"
                                             className={`${authorizationParamsError ? 'border-border-danger' : 'border-border-default'}  ${
                                                 authorizationParamsError ? 'text-status-danger-text' : 'text-text-secondary'
-                                            } focus:ring-border-selected bg-surface-input block focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-disabled shadow-xs focus:outline-hidden`}
+                                            } focus:ring-border-selected bg-surface-input block focus:border-border-selected focus:ring-border-selected block w-full appearance-none rounded-md border px-3 py-1 text-sm placeholder:text-text-placeholder shadow-xs focus:outline-hidden`}
                                             onChange={handleAuthorizationParamsChange}
                                         />
                                     </div>
+                                    <FieldDescription className="mt-1">{AUTHORIZATION_PARAMS_DESCRIPTION}</FieldDescription>
                                 </div>
                             )}
                             {(authMode === 'TWO_STEP' || authMode === 'JWT') && (
@@ -1080,10 +1062,10 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
 
                                                 <div className="mt-1">
                                                     <SecretInput
-                                                        copy={true}
+                                                        editable
                                                         id={`credential-${paramName}`}
                                                         name={`credential-${paramName}`}
-                                                        value={credentialsState[paramName]}
+                                                        value={credentialsState[paramName] ?? ''}
                                                         onChange={(e) => handleCredentialParamsChange(paramName, e.target.value)}
                                                     />
                                                 </div>
@@ -1103,10 +1085,10 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
 
                                                 <div className="mt-1">
                                                     <SecretInput
-                                                        copy={true}
+                                                        editable
                                                         id={`assertion-option-${paramName}`}
                                                         name={`assertion-option-${paramName}`}
-                                                        value={assertionOptionState[paramName]}
+                                                        value={assertionOptionState[paramName] ?? ''}
                                                         onChange={(e) => handleAssertionOptionParamsChange(paramName, e.target.value)}
                                                     />
                                                 </div>
@@ -1129,7 +1111,7 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                 </div>
                                 <div>
                                     <div className="mt-6">
-                                        <Prism className="transparent-code" language="typescript" colorScheme="dark">
+                                        <Prism language="typescript" colorScheme={darkMode ? 'dark' : 'light'} getPrismTheme={getTokenPrismTheme}>
                                             {snippet()}
                                         </Prism>
                                     </div>
@@ -1150,7 +1132,12 @@ nango.${integration.meta.authMode === 'NONE' ? 'create' : 'auth'}('${integration
                                     Integration
                                 </Link>{' '}
                                 first to create a Connection. Follow the{' '}
-                                <a href="https://nango.dev/docs/guides/auth/auth-guide" className="text-text-link" target="_blank" rel="noreferrer">
+                                <a
+                                    href="https://nango.dev/docs/guides/auth/setup#create-integration"
+                                    className="text-text-link"
+                                    target="_blank"
+                                    rel="noreferrer"
+                                >
                                     Authorize an API guide
                                 </a>{' '}
                                 for more instructions.

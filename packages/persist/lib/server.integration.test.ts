@@ -2,11 +2,13 @@ import fetch from 'node-fetch';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import db, { multipleMigrations } from '@nangohq/database';
+import { mintTaskCapabilityToken } from '@nangohq/internal-auth/testing';
 import { logContextGetter, migrateLogsMapping } from '@nangohq/logs';
 import { records } from '@nangohq/records';
 import { formatRecords } from '@nangohq/records/lib/helpers/format.js';
 import {
     accountService,
+    agentSessionResultModel,
     configService,
     connectionService,
     createPlan,
@@ -15,6 +17,7 @@ import {
     environmentService,
     getProvider,
     secretService,
+    seeders,
     SyncJobsType,
     SyncStatus
 } from '@nangohq/shared';
@@ -25,6 +28,28 @@ import { server } from './server.js';
 import type { UnencryptedRecordData } from '@nangohq/records';
 import type { Sync, Job as SyncJob } from '@nangohq/shared';
 import type { AllAuthCredentials, DBAPISecret, DBEnvironment, DBPlan, DBSyncConfig, DBTeam } from '@nangohq/types';
+import type { Server } from 'node:http';
+
+interface PersistEnvModule {
+    envs: {
+        NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: { kid: string; publicKey: string }[];
+    } & Record<string, unknown>;
+}
+
+const { taskKeyId, taskKeyMaterial } = await vi.hoisted(async () => {
+    const { ed25519TestMaterial } = await import('@nangohq/internal-auth/testing');
+    return { taskKeyId: 'persist-task-test', taskKeyMaterial: ed25519TestMaterial() };
+});
+
+vi.mock('./env.js', async (importOriginal) => {
+    const actual = await importOriginal<PersistEnvModule>();
+    return {
+        envs: {
+            ...actual.envs,
+            NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS: [...actual.envs.NANGO_INTERNAL_AUTH_JOBS_PUBLIC_KEYS, { kid: taskKeyId, publicKey: taskKeyMaterial.raw }]
+        }
+    };
+});
 
 const mockSecretKey = 'secret-key';
 
@@ -42,14 +67,20 @@ interface testSeed {
 describe('Persist API', () => {
     const port = 3096;
     const serverUrl = `http://localhost:${port}`;
+    let httpServer: Server | undefined;
     let seed: testSeed;
+    let otherTenantSeed: testSeed;
+    const mockOtherTenantSecretKey = 'other-tenant-secret-key';
 
     beforeAll(async () => {
         await multipleMigrations();
         await records.migrate();
         await migrateLogsMapping();
         seed = await initDb();
-        server.listen(port);
+        otherTenantSeed = await initDb();
+        httpServer = await new Promise<Server>((resolve) => {
+            const listener = server.listen(port, () => resolve(listener));
+        });
 
         vi.spyOn(accountService, 'getPersistAuthContext').mockImplementation((key) => {
             if (key === mockSecretKey) {
@@ -61,12 +92,28 @@ describe('Persist API', () => {
                     })
                 );
             }
+            if (key === mockOtherTenantSecretKey) {
+                return Promise.resolve(
+                    Ok({
+                        account: { id: otherTenantSeed.account.id },
+                        environment: { id: otherTenantSeed.env.id, name: otherTenantSeed.env.name },
+                        plan: {
+                            id: otherTenantSeed.plan.id,
+                            name: otherTenantSeed.plan.name,
+                            records_store: otherTenantSeed.plan.records_store
+                        }
+                    })
+                );
+            }
             return Promise.resolve(Ok(null));
         });
     });
 
     afterAll(async () => {
-        await clearDb();
+        vi.restoreAllMocks();
+        if (httpServer) {
+            await new Promise<void>((resolve) => httpServer?.close(() => resolve()));
+        }
     });
 
     it('should server /health', async () => {
@@ -349,8 +396,8 @@ describe('Persist API', () => {
                 code: 'invalid_request',
                 errors: [
                     {
-                        code: 'invalid_union',
-                        message: 'Invalid input',
+                        code: 'too_big',
+                        message: 'Too big: expected string to have <=255 characters',
                         path: ['records', '0', 'id']
                     }
                 ]
@@ -359,6 +406,15 @@ describe('Persist API', () => {
     });
 
     describe('getCursor', () => {
+        it('should 400 for an agent session result model', async () => {
+            const model = agentSessionResultModel('0b5ff4f1-8d3b-4e0a-9d4c-3f0d6c1b2a10');
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/cursor?model=${model}&offset=last`, {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${mockSecretKey}`, 'Content-Type': 'application/json' }
+            });
+            expect(response.status).toEqual(400);
+        });
+
         it('should return an empty response if no records', async () => {
             const model = 'does-not-exist';
             const cursorUrl = `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/cursor?model=${model}&offset=last`;
@@ -437,6 +493,15 @@ describe('Persist API', () => {
     });
 
     describe('getRecords', () => {
+        it('should 400 for an agent session result model', async () => {
+            const model = agentSessionResultModel('0b5ff4f1-8d3b-4e0a-9d4c-3f0d6c1b2a10');
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/records?model=${model}`, {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${mockSecretKey}`, 'Content-Type': 'application/json' }
+            });
+            expect(response.status).toEqual(400);
+        });
+
         it('should 400 if no model given', async () => {
             const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/records`, {
                 method: 'GET',
@@ -502,51 +567,301 @@ describe('Persist API', () => {
         });
     });
 
-    describe('deleteOutdatedRecords', () => {
-        it('should delete outdated records', async () => {
-            const model = 'DeleteOutdatedModel';
-            await insertRecords(seed, model, [
-                { id: '1', name: 'new1' },
-                { id: '2', name: 'new2' },
-                { id: '3', name: 'new3' }
-            ]);
-
-            // create another sync job to simulate a new run
-            const newSyncJob = await createSyncJob({
-                sync_id: seed.sync.id,
-                type: SyncJobsType.FULL,
-                status: SyncStatus.RUNNING,
-                job_id: `another-job`,
-                nangoConnection: seed.connection
-            });
-            if (!newSyncJob) {
-                throw new Error('Sync job not created');
-            }
-
-            await insertRecords(seed, model, [
-                { id: '3', name: 'new3' },
-                { id: '4', name: 'new4' },
-                { id: '5', name: 'new5' }
-            ]);
-
-            const response = await fetch(
-                `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${newSyncJob.id}/outdated`,
+    describe('getAgentSessionResult', () => {
+        const sessionId = '0b5ff4f1-8d3b-4e0a-9d4c-3f0d6c1b2a10';
+        const recordId = '5c1f7c0e-2f3a-4c59-8f0b-7a6f1d2e3b4c';
+        const getResult = async ({ sessionId, ...query }: Record<string, string>, connectionId = seed.connection.id) =>
+            fetch(
+                `${serverUrl}/environment/${seed.env.id}/connection/${connectionId}/agent-session-result/${sessionId}?${new URLSearchParams(query).toString()}`,
                 {
-                    method: 'DELETE',
-                    body: JSON.stringify({
-                        model,
-                        activityLogId: seed.activityLogId
-                    }),
-                    headers: {
-                        Authorization: `Bearer ${mockSecretKey}`,
-                        'Content-Type': 'application/json'
-                    }
+                    method: 'GET',
+                    headers: { Authorization: `Bearer ${mockSecretKey}`, 'Content-Type': 'application/json' }
                 }
             );
+
+        beforeAll(async () => {
+            await insertRecords(seed, agentSessionResultModel(sessionId), [
+                { id: recordId, tool: 'list-emails', data: { emails: ['a', 'b'] } },
+                { id: '9d8c7b6a-5e4f-4a3b-9c2d-1e0f9a8b7c6d', tool: 'list-contacts', data: { contacts: [] } }
+            ]);
+        });
+
+        it('should return the stored result', async () => {
+            const response = await getResult({ sessionId, recordId });
+
             expect(response.status).toEqual(200);
-            const body = await response.json();
-            expect(body).toMatchObject({
-                deletedKeys: expect.arrayContaining(['1', '2'])
+            expect(await response.json()).toMatchObject({ record: { id: recordId, tool: 'list-emails', data: { emails: ['a', 'b'] } } });
+        });
+
+        it('should return null for a result of another session', async () => {
+            const response = await getResult({ sessionId: '11111111-2222-4333-8444-555555555555', recordId });
+
+            expect(response.status).toEqual(200);
+            expect(await response.json()).toEqual({ record: null });
+        });
+
+        it('should return null for an unknown record', async () => {
+            const response = await getResult({ sessionId, recordId: '11111111-2222-4333-8444-555555555555' });
+
+            expect(response.status).toEqual(200);
+            expect(await response.json()).toEqual({ record: null });
+        });
+
+        it('should 400 when given a model', async () => {
+            const response = await getResult({ sessionId, recordId, model: 'GetRecordsModel' });
+
+            expect(response.status).toEqual(400);
+        });
+
+        it('should 400 when the session id is not a uuid', async () => {
+            const response = await getResult({ sessionId: 'GetRecordsModel', recordId });
+
+            expect(response.status).toEqual(400);
+        });
+
+        it('should 404 for a connection outside the environment', async () => {
+            const response = await getResult({ sessionId, recordId }, 999999);
+
+            expect(response.status).toEqual(404);
+        });
+    });
+
+    describe('deleteOutdatedRecords', () => {
+        describe('streaming client (Accept: application/x-ndjson)', () => {
+            it('should delete outdated records', async () => {
+                const model = 'DeleteOutdatedModel';
+                await insertRecords(seed, model, [
+                    { id: '1', name: 'new1' },
+                    { id: '2', name: 'new2' },
+                    { id: '3', name: 'new3' }
+                ]);
+
+                // create another sync job to simulate a new run
+                const newSyncJob = await createSyncJob({
+                    sync_id: seed.sync.id,
+                    type: SyncJobsType.FULL,
+                    status: SyncStatus.RUNNING,
+                    job_id: `another-job`,
+                    nangoConnection: seed.connection
+                });
+                if (!newSyncJob) {
+                    throw new Error('Sync job not created');
+                }
+
+                await insertRecords(seed, model, [
+                    { id: '3', name: 'new3' },
+                    { id: '4', name: 'new4' },
+                    { id: '5', name: 'new5' }
+                ]);
+
+                const response = await fetch(
+                    `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${newSyncJob.id}/outdated`,
+                    {
+                        method: 'DELETE',
+                        body: JSON.stringify({
+                            model,
+                            activityLogId: seed.activityLogId
+                        }),
+                        headers: {
+                            Authorization: `Bearer ${mockSecretKey}`,
+                            'Content-Type': 'application/json',
+                            Accept: 'application/x-ndjson'
+                        }
+                    }
+                );
+                expect(response.status).toEqual(200);
+                expect(response.headers.get('content-type')).toEqual('application/x-ndjson');
+
+                const lines = (await response.text())
+                    .split('\n')
+                    .map((line) => line.trim())
+                    .filter((line) => line.length > 0)
+                    .map((line) => JSON.parse(line));
+
+                for (const line of lines.slice(0, -1)) {
+                    expect(line).toMatchObject({ status: 'in_progress', deleted: expect.any(Number), page: expect.any(Number) });
+                }
+                expect(lines.at(-1)).toMatchObject({
+                    status: 'done',
+                    deletedKeys: expect.arrayContaining(['1', '2'])
+                });
+            });
+
+            it('should write a terminal error line and still end the response when post-delete bookkeeping fails', async () => {
+                const model = 'DeleteOutdatedBookkeepingFailureModel';
+                await insertRecords(seed, model, [
+                    { id: '1', name: 'new1' },
+                    { id: '2', name: 'new2' }
+                ]);
+
+                const syncJob = await createSyncJob({
+                    sync_id: seed.sync.id,
+                    type: SyncJobsType.FULL,
+                    status: SyncStatus.RUNNING,
+                    job_id: 'bookkeeping-failure',
+                    nangoConnection: seed.connection
+                });
+                if (!syncJob) {
+                    throw new Error('Sync job not created');
+                }
+
+                const shared = await import('@nangohq/shared');
+                const update = vi.spyOn(shared, 'updateSyncJobResult').mockRejectedValue(new Error('Failed to query sync job'));
+                try {
+                    const response = await fetch(
+                        `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${syncJob.id}/outdated`,
+                        {
+                            method: 'DELETE',
+                            body: JSON.stringify({ model, activityLogId: seed.activityLogId }),
+                            headers: {
+                                Authorization: `Bearer ${mockSecretKey}`,
+                                'Content-Type': 'application/json',
+                                Accept: 'application/x-ndjson'
+                            }
+                        }
+                    );
+
+                    expect(response.status).toEqual(200);
+                    expect(response.headers.get('content-type')).toEqual('application/x-ndjson');
+
+                    const lines = (await response.text())
+                        .split('\n')
+                        .map((line) => line.trim())
+                        .filter((line) => line.length > 0)
+                        .map((line) => JSON.parse(line));
+
+                    expect(lines.at(-1)).toMatchObject({
+                        status: 'error',
+                        error: { code: 'delete_outdated_records_failed', message: expect.stringContaining('Failed to query sync job') }
+                    });
+                } finally {
+                    update.mockRestore();
+                }
+            });
+        });
+
+        describe('legacy client (no Accept: application/x-ndjson header)', () => {
+            it('should return a single buffered JSON response on success', async () => {
+                const model = 'DeleteOutdatedLegacyModel';
+                await insertRecords(seed, model, [
+                    { id: '1', name: 'new1' },
+                    { id: '2', name: 'new2' },
+                    { id: '3', name: 'new3' }
+                ]);
+
+                const newSyncJob = await createSyncJob({
+                    sync_id: seed.sync.id,
+                    type: SyncJobsType.FULL,
+                    status: SyncStatus.RUNNING,
+                    job_id: `another-job-legacy`,
+                    nangoConnection: seed.connection
+                });
+                if (!newSyncJob) {
+                    throw new Error('Sync job not created');
+                }
+
+                await insertRecords(seed, model, [
+                    { id: '3', name: 'new3' },
+                    { id: '4', name: 'new4' },
+                    { id: '5', name: 'new5' }
+                ]);
+
+                const response = await fetch(
+                    `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${newSyncJob.id}/outdated`,
+                    {
+                        method: 'DELETE',
+                        body: JSON.stringify({
+                            model,
+                            activityLogId: seed.activityLogId
+                        }),
+                        headers: {
+                            Authorization: `Bearer ${mockSecretKey}`,
+                            'Content-Type': 'application/json'
+                        }
+                    }
+                );
+
+                expect(response.status).toEqual(200);
+                expect(response.headers.get('content-type')).toEqual('application/json; charset=utf-8');
+
+                const body: unknown = await response.json();
+                expect(body).toStrictEqual({ deletedKeys: expect.arrayContaining(['1', '2']) });
+            });
+
+            it('should return a single buffered JSON error response when post-delete bookkeeping fails', async () => {
+                const model = 'DeleteOutdatedLegacyBookkeepingFailureModel';
+                await insertRecords(seed, model, [
+                    { id: '1', name: 'new1' },
+                    { id: '2', name: 'new2' }
+                ]);
+
+                const syncJob = await createSyncJob({
+                    sync_id: seed.sync.id,
+                    type: SyncJobsType.FULL,
+                    status: SyncStatus.RUNNING,
+                    job_id: 'bookkeeping-failure-legacy',
+                    nangoConnection: seed.connection
+                });
+                if (!syncJob) {
+                    throw new Error('Sync job not created');
+                }
+
+                const shared = await import('@nangohq/shared');
+                const update = vi.spyOn(shared, 'updateSyncJobResult').mockRejectedValue(new Error('Failed to query sync job'));
+                try {
+                    const response = await fetch(
+                        `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${syncJob.id}/outdated`,
+                        {
+                            method: 'DELETE',
+                            body: JSON.stringify({ model, activityLogId: seed.activityLogId }),
+                            headers: {
+                                Authorization: `Bearer ${mockSecretKey}`,
+                                'Content-Type': 'application/json'
+                            }
+                        }
+                    );
+
+                    expect(response.status).toEqual(500);
+                    expect(response.headers.get('content-type')).toEqual('application/json; charset=utf-8');
+                    expect(await response.json()).toMatchObject({
+                        error: { code: 'delete_outdated_records_failed', message: expect.stringContaining('Failed to query sync job') }
+                    });
+                } finally {
+                    update.mockRestore();
+                }
+            });
+
+            it('should not stream in_progress lines to a legacy client', async () => {
+                const model = 'DeleteOutdatedLegacyNoProgressModel';
+                await insertRecords(seed, model, [{ id: '1', name: 'new1' }]);
+
+                const newSyncJob = await createSyncJob({
+                    sync_id: seed.sync.id,
+                    type: SyncJobsType.FULL,
+                    status: SyncStatus.RUNNING,
+                    job_id: `another-job-legacy-no-progress`,
+                    nangoConnection: seed.connection
+                });
+                if (!newSyncJob) {
+                    throw new Error('Sync job not created');
+                }
+
+                const response = await fetch(
+                    `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${newSyncJob.id}/outdated`,
+                    {
+                        method: 'DELETE',
+                        body: JSON.stringify({ model, activityLogId: seed.activityLogId }),
+                        headers: {
+                            Authorization: `Bearer ${mockSecretKey}`,
+                            'Content-Type': 'application/json'
+                        }
+                    }
+                );
+
+                const text = await response.text();
+
+                expect(text.trim().split('\n')).toHaveLength(1);
+                expect(JSON.parse(text)).toStrictEqual({ deletedKeys: ['1'] });
             });
         });
     });
@@ -589,6 +904,67 @@ describe('Persist API', () => {
                 }
             );
             expect(response.status).toEqual(400);
+        });
+
+        describe('streaming client (Accept: application/x-ndjson)', () => {
+            it('should stream progress and a terminal done line', async () => {
+                const model = 'DeleteHardStreamingModel';
+                await insertRecords(seed, model, [
+                    { id: '1', name: 'r1' },
+                    { id: '2', name: 'r2' },
+                    { id: '3', name: 'r3' }
+                ]);
+
+                const response = await fetch(
+                    `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${seed.syncJob.id}/records/hard`,
+                    {
+                        method: 'DELETE',
+                        body: JSON.stringify({ model }),
+                        headers: {
+                            Authorization: `Bearer ${mockSecretKey}`,
+                            'Content-Type': 'application/json',
+                            Accept: 'application/x-ndjson'
+                        }
+                    }
+                );
+                expect(response.status).toEqual(200);
+                expect(response.headers.get('content-type')).toEqual('application/x-ndjson');
+
+                const lines = (await response.text())
+                    .split('\n')
+                    .map((line) => line.trim())
+                    .filter((line) => line.length > 0)
+                    .map((line) => JSON.parse(line));
+
+                for (const line of lines.slice(0, -1)) {
+                    expect(line).toMatchObject({ status: 'in_progress', deleted: expect.any(Number), page: expect.any(Number) });
+                }
+                expect(lines.at(-1)).toMatchObject({ status: 'done', deletedCount: 3, hasMore: false });
+            });
+        });
+
+        describe('legacy client (no Accept: application/x-ndjson header)', () => {
+            it('should not stream in_progress lines to a legacy client', async () => {
+                const model = 'DeleteHardLegacyNoProgressModel';
+                await insertRecords(seed, model, [{ id: '1', name: 'r1' }]);
+
+                const response = await fetch(
+                    `${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${seed.syncJob.id}/records/hard`,
+                    {
+                        method: 'DELETE',
+                        body: JSON.stringify({ model }),
+                        headers: {
+                            Authorization: `Bearer ${mockSecretKey}`,
+                            'Content-Type': 'application/json'
+                        }
+                    }
+                );
+
+                const text = await response.text();
+
+                expect(text.trim().split('\n')).toHaveLength(1);
+                expect(JSON.parse(text)).toStrictEqual({ deletedCount: 1, hasMore: false });
+            });
         });
     });
 
@@ -741,16 +1117,315 @@ describe('Persist API', () => {
             expect(response.status).toEqual(409);
             expect(await response.json()).toMatchObject({ error: { code: 'checkpoint_conflict' } });
         });
+
+        it('should return 204 when deleting a non-existent checkpoint', async () => {
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/checkpoint`, {
+                method: 'DELETE',
+                body: JSON.stringify({ key: 'test-checkpoint-delete-missing', expectedVersion: 1 }),
+                headers: {
+                    Authorization: `Bearer ${mockSecretKey}`,
+                    'Content-Type': 'application/json'
+                }
+            });
+            expect(response.status).toEqual(204);
+        });
+    });
+
+    describe('connection ownership', () => {
+        const authHeaders = { Authorization: `Bearer ${mockSecretKey}`, 'Content-Type': 'application/json' };
+
+        it("rejects a read on another tenant's connection (getRecords)", async () => {
+            const response = await fetch(
+                `${serverUrl}/environment/${seed.env.id}/connection/${otherTenantSeed.connection.id}/records?model=Account&limit=100`,
+                { headers: authHeaders }
+            );
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'connection_not_found' } });
+        });
+
+        it("rejects a cursor lookup on another tenant's connection (getCursor)", async () => {
+            const response = await fetch(
+                `${serverUrl}/environment/${seed.env.id}/connection/${otherTenantSeed.connection.id}/cursor?model=Account&offset=first`,
+                { headers: authHeaders }
+            );
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'connection_not_found' } });
+        });
+
+        it("rejects a checkpoint write on another tenant's connection (putCheckpoint)", async () => {
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${otherTenantSeed.connection.id}/checkpoint`, {
+                method: 'PUT',
+                body: JSON.stringify({ key: 'k', checkpoint: {}, expectedVersion: 1 }),
+                headers: authHeaders
+            });
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'connection_not_found' } });
+        });
+
+        it("rejects a soft-delete of another tenant's outdated records (deleteOutdatedRecords)", async () => {
+            const response = await fetch(
+                `${serverUrl}/environment/${seed.env.id}/connection/${otherTenantSeed.connection.id}/sync/x/job/${Number.MAX_SAFE_INTEGER}/outdated`,
+                {
+                    method: 'DELETE',
+                    body: JSON.stringify({ model: 'Account', activityLogId: seed.activityLogId }),
+                    headers: authHeaders
+                }
+            );
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
+
+        it("rejects a permanent hard-delete of another tenant's records (deleteHardRecords)", async () => {
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${otherTenantSeed.connection.id}/sync/x/job/1/records/hard`, {
+                method: 'DELETE',
+                body: JSON.stringify({ model: 'Account' }),
+                headers: authHeaders
+            });
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
+
+        it("rejects a write of records onto another tenant's connection (postRecords, the shared recordsPath route)", async () => {
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${otherTenantSeed.connection.id}/sync/x/job/1/records`, {
+                method: 'POST',
+                body: JSON.stringify({
+                    model: 'Account',
+                    records: [{ id: '1' }],
+                    providerConfigKey: 'provider-test',
+                    connectionId: otherTenantSeed.connection.connection_id,
+                    activityLogId: seed.activityLogId,
+                    merging: { strategy: 'override' }
+                }),
+                headers: authHeaders
+            });
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
+
+        it('rejects a nonexistent connection id with the same 404, not a different error', async () => {
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/999999999/records?model=Account&limit=100`, {
+                headers: authHeaders
+            });
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'connection_not_found' } });
+        });
+
+        it('parses a scientific-notation connection id the same way the route\'s own zod schema does (regression: parseInt and Number disagree on "1e2")', async () => {
+            // Under parseInt, "<id>e2" is just <id> — the caller's own real connection. Under
+            // Number (what the route's z.coerce.number().int().positive() schema uses
+            // downstream), it's <id> * 100 — a different, near-certainly nonexistent id. If this
+            // middleware parsed with parseInt, it would authorize against the caller's own real
+            // connection while the route handler went on to act on a completely different
+            // numeric id, defeating the ownership check entirely.
+            const scientificNotationId = `${seed.connection.id}e2`;
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${scientificNotationId}/records?model=Account&limit=100`, {
+                headers: authHeaders
+            });
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'connection_not_found' } });
+        });
+
+        it('still allows a tenant to access its own connection (no regression)', async () => {
+            const response = await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/records?model=Account&limit=100`, {
+                headers: authHeaders
+            });
+            expect(response.status).toEqual(200);
+        });
+
+        it('rejects every connection route when the connection belongs to another environment', async () => {
+            const routes = connectionRoutes();
+            expect(routes).toHaveLength(11);
+            for (const route of routes) {
+                const path = route.path
+                    .replace(':environmentId', String(seed.env.id))
+                    .replace(':nangoConnectionId', String(otherTenantSeed.connection.id))
+                    .replace(':syncId', otherTenantSeed.sync.id)
+                    .replace(':syncJobId', String(otherTenantSeed.syncJob.id));
+                const response = await fetch(`${serverUrl}${path}`, { method: route.method, headers: authHeaders });
+                expect(response.status).toEqual(404);
+                expect(await response.json()).toMatchObject({
+                    error: { code: route.path.includes(':syncJobId') ? 'sync_job_not_found' : 'connection_not_found' }
+                });
+            }
+        });
+
+        it("also rejects the other tenant reaching into this seed's connection, using its own valid credentials", async () => {
+            const response = await fetch(
+                `${serverUrl}/environment/${otherTenantSeed.env.id}/connection/${seed.connection.id}/records?model=Account&limit=100`,
+                {
+                    headers: { Authorization: `Bearer ${mockOtherTenantSecretKey}`, 'Content-Type': 'application/json' }
+                }
+            );
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'connection_not_found' } });
+        });
+    });
+
+    describe('sync job ownership', () => {
+        const outsideModel = 'OutsideModel';
+
+        async function taskToken(): Promise<string> {
+            return await mintTaskCapabilityToken({
+                privateKey: taskKeyMaterial.pem,
+                kid: taskKeyId,
+                taskId: 'task-1',
+                res: { environmentId: seed.env.id, connectionId: seed.connection.id, syncId: seed.sync.id },
+                scopes: ['persist:records']
+            });
+        }
+
+        async function postRecords(syncJobId: number, model: string) {
+            return await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${seed.sync.id}/job/${syncJobId}/records`, {
+                method: 'POST',
+                body: JSON.stringify({
+                    model,
+                    records: [{ id: 'foreign-1', name: 'nope' }],
+                    providerConfigKey: seed.connection.provider_config_key,
+                    connectionId: seed.connection.connection_id,
+                    activityLogId: seed.activityLogId,
+                    merging: { strategy: 'override' }
+                }),
+                headers: {
+                    Authorization: `Bearer ${await taskToken()}`,
+                    'Content-Type': 'application/json'
+                }
+            });
+        }
+
+        async function jobResult(id: number): Promise<unknown> {
+            const row = await db.knex.select<{ result: unknown }>('result').from('_nango_sync_jobs').where({ id }).first();
+            return row?.result ?? null;
+        }
+
+        async function recordCount(model: string): Promise<number> {
+            const found = (await records.getRecords({ connectionId: seed.connection.id, model, plan: null })).unwrap();
+            return found.records.length;
+        }
+
+        it("rejects another environment's job id and does not write records or job results", async () => {
+            const before = await jobResult(otherTenantSeed.syncJob.id);
+            const response = await postRecords(otherTenantSeed.syncJob.id, outsideModel);
+            expect(response.status).toEqual(404);
+            const body = await response.text();
+            expect(body).not.toContain('declared sync models');
+            expect(JSON.parse(body)).toMatchObject({ error: { code: 'sync_job_not_found' } });
+            expect(await jobResult(otherTenantSeed.syncJob.id)).toEqual(before);
+            expect(await recordCount(outsideModel)).toEqual(0);
+        });
+
+        it("rejects another sync's job id on the same connection", async () => {
+            const syncConfig = await db.knex.from<DBSyncConfig>('_nango_sync_configs').where({ id: seed.sync.sync_config_id }).first();
+            if (!syncConfig) {
+                throw new Error('sync config not found');
+            }
+            const otherSync = await createSync({ connectionId: seed.connection.id, syncConfig, variant: 'other' });
+            if (!otherSync) {
+                throw new Error('other sync not created');
+            }
+            const otherJob = await createSyncJob({
+                sync_id: otherSync.id,
+                type: SyncJobsType.FULL,
+                status: SyncStatus.RUNNING,
+                job_id: 'other-sync-job',
+                nangoConnection: seed.connection
+            });
+            if (!otherJob) {
+                throw new Error('other sync job not created');
+            }
+
+            const response = await postRecords(otherJob.id, outsideModel);
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
+
+        it('rejects an unknown job id before the model allowlist can be skipped', async () => {
+            const response = await postRecords(Number.MAX_SAFE_INTEGER, outsideModel);
+            expect(response.status).toEqual(404);
+            const body = await response.text();
+            expect(body).not.toContain('declared sync models');
+            expect(JSON.parse(body)).toMatchObject({ error: { code: 'sync_job_not_found' } });
+            expect(await recordCount(outsideModel)).toEqual(0);
+        });
+
+        async function postRecordsWithSecret(syncId: string, syncJobId: number) {
+            return await fetch(`${serverUrl}/environment/${seed.env.id}/connection/${seed.connection.id}/sync/${syncId}/job/${syncJobId}/records`, {
+                method: 'POST',
+                body: JSON.stringify({
+                    model: outsideModel,
+                    records: [{ id: 'foreign-1', name: 'nope' }],
+                    providerConfigKey: seed.connection.provider_config_key,
+                    connectionId: seed.connection.connection_id,
+                    activityLogId: seed.activityLogId,
+                    merging: { strategy: 'override' }
+                }),
+                headers: {
+                    Authorization: `Bearer ${mockSecretKey}`,
+                    'Content-Type': 'application/json'
+                }
+            });
+        }
+
+        it("rejects another environment's job id for a secret-key caller", async () => {
+            const response = await postRecordsWithSecret(seed.sync.id, otherTenantSeed.syncJob.id);
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
+
+        it("rejects another sync's job id on the same connection for a secret-key caller", async () => {
+            const syncConfig = await db.knex.from<DBSyncConfig>('_nango_sync_configs').where({ id: seed.sync.sync_config_id }).first();
+            if (!syncConfig) {
+                throw new Error('sync config not found');
+            }
+            const otherSync = await createSync({ connectionId: seed.connection.id, syncConfig, variant: 'secret-other' });
+            if (!otherSync) {
+                throw new Error('other sync not created');
+            }
+            const otherJob = await createSyncJob({
+                sync_id: otherSync.id,
+                type: SyncJobsType.FULL,
+                status: SyncStatus.RUNNING,
+                job_id: 'secret-other-sync-job',
+                nangoConnection: seed.connection
+            });
+            if (!otherJob) {
+                throw new Error('other sync job not created');
+            }
+
+            const response = await postRecordsWithSecret(seed.sync.id, otherJob.id);
+            expect(response.status).toEqual(404);
+            expect(await response.json()).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
+
+        it('returns 404 when the sync id is not a uuid', async () => {
+            const response = await postRecordsWithSecret('not-a-uuid', seed.syncJob.id);
+            expect(response.status).toEqual(404);
+            const body = await response.text();
+            expect(body).not.toContain('invalid input syntax');
+            expect(JSON.parse(body)).toMatchObject({ error: { code: 'sync_job_not_found' } });
+        });
     });
 });
 
+function connectionRoutes(): { method: string; path: string }[] {
+    const stack = (server as unknown as { router: { stack: { route?: { path: string; methods: Record<string, boolean> } }[] } }).router.stack;
+    return stack.flatMap((layer) => {
+        const route = layer.route;
+        if (!route?.path.includes(':nangoConnectionId')) {
+            return [];
+        }
+        return Object.entries(route.methods)
+            .filter(([, enabled]) => enabled)
+            .map(([method]) => ({ method: method.toUpperCase(), path: route.path }));
+    });
+}
+
 const initDb = async () => {
     const now = new Date();
-    const env = await environmentService.createEnvironment(db.knex, { accountId: 0, name: 'testEnv' });
-    if (!env) throw new Error('Environment not created');
+    const account = await seeders.createAccount();
+    const env = (await environmentService.createEnvironment(db.knex, { accountId: account.id, name: 'testEnv' })).unwrap().environment;
     const secret = (await secretService.getDefaultSecretForEnv(db.knex, env)).unwrap();
 
-    const plan = (await createPlan(db.knex, { account_id: 0, name: 'free' })).unwrap();
+    const plan = (await createPlan(db.knex, { account_id: account.id, name: 'free' })).unwrap();
 
     const logCtx = await logContextGetter.create(
         { operation: { type: 'sync', action: 'run' } },
@@ -830,7 +1505,7 @@ const initDb = async () => {
     }
 
     return {
-        account: (await accountService.getAccountById(db.knex, 0))!,
+        account,
         env,
         secret,
         plan,
@@ -839,15 +1514,6 @@ const initDb = async () => {
         sync,
         syncJob
     };
-};
-
-const clearDb = async () => {
-    await db.knex.raw(`DROP SCHEMA nango CASCADE`);
-    await db.knex.raw(`CREATE SCHEMA nango`);
-    // The keystore migration tracker is in the 'migrations' schema and survives the drop.
-    // Clear it so migrateKeystore re-runs and recreates private_keys in the new nango schema.
-    await db.knex.raw(`DELETE FROM migrations.migrations_keystore_lock`).catch(() => {});
-    await db.knex.raw(`DELETE FROM migrations.migrations_keystore`).catch(() => {});
 };
 
 const insertRecords = async (seed: testSeed, model: string, toInsert: UnencryptedRecordData[]) => {

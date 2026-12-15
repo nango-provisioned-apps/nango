@@ -1,11 +1,11 @@
 import * as OTPAuth from 'otpauth';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import db from '@nangohq/database';
 import { mfaService, seeders, userService } from '@nangohq/shared';
 import { nanoid, normalizeEmail } from '@nangohq/utils';
 
 import type { runServer as runServerType } from '../../../../utils/tests.js';
-import type * as featureFlagsType from '@nangohq/feature-flags';
 
 const workosMocks = vi.hoisted(() => {
     process.env['FLAG_MANAGED_AUTH_ENABLED'] = 'true';
@@ -18,7 +18,8 @@ const workosMocks = vi.hoisted(() => {
     return {
         authenticateWithCode: vi.fn(),
         authenticateWithEmailVerification: vi.fn(),
-        getOrganization: vi.fn()
+        getOrganization: vi.fn(),
+        get: vi.fn()
     };
 });
 
@@ -30,7 +31,8 @@ vi.mock('../../../../clients/workos.client.js', () => ({
         },
         organizations: {
             getOrganization: workosMocks.getOrganization
-        }
+        },
+        get: workosMocks.get
     })
 }));
 
@@ -40,13 +42,11 @@ type RunServer = typeof runServerType;
 
 let api: Awaited<ReturnType<RunServer>>;
 let runServer: RunServer;
-let featureFlags: typeof featureFlagsType;
 
 describe(`POST ${route}`, () => {
     beforeAll(async () => {
         vi.resetModules();
         ({ runServer } = await import('../../../../utils/tests.js'));
-        featureFlags = await import('@nangohq/feature-flags');
         api = await runServer();
     });
 
@@ -67,6 +67,104 @@ describe(`POST ${route}`, () => {
         expect(callbackRes.status).toBe(302);
         expect(callbackRes.headers.get('location')).toBe('http://localhost:3003/signin?error=sso_session_expired');
         expect(workosMocks.authenticateWithCode).not.toHaveBeenCalled();
+    });
+
+    it('should not create a managed user while resuming OAuth consent', async () => {
+        const email = `${nanoid()}@example.com`;
+        const returnTo = '/oauth/consent/interaction-id/review';
+        const state = Buffer.from(JSON.stringify({ returnTo })).toString('base64');
+
+        workosMocks.authenticateWithCode.mockResolvedValue({
+            user: { email, firstName: 'Managed', lastName: 'User' },
+            organizationId: undefined
+        });
+
+        const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123&state=${encodeURIComponent(state)}`, {
+            redirect: 'manual'
+        });
+
+        expect(callbackRes.status).toBe(302);
+        expect(callbackRes.headers.get('location')).toBe(
+            'http://localhost:3003/signin?error=oauth_signup_not_allowed&next=%2Foauth%2Fconsent%2Finteraction-id%2Freview'
+        );
+        expect(await userService.getUserByEmail(email)).toBeNull();
+    });
+
+    it('should not create an account for a disposable email', async () => {
+        const email = `${nanoid()}@mailinator.com`;
+
+        workosMocks.authenticateWithCode.mockResolvedValue({
+            user: { email, firstName: 'Managed', lastName: 'User' },
+            organizationId: undefined
+        });
+
+        const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123`, {
+            redirect: 'manual'
+        });
+
+        expect(callbackRes.status).toBe(302);
+        expect(callbackRes.headers.get('location')).toBe('http://localhost:3003/signin?error=disposable_email');
+        expect(await userService.getUserByEmail(email)).toBeNull();
+    });
+
+    it('should let an existing managed user resume OAuth consent', async () => {
+        const { user } = await seeders.seedAccountEnvAndUser();
+        const returnTo = '/oauth/consent/interaction-id/review';
+        const state = Buffer.from(JSON.stringify({ returnTo })).toString('base64');
+
+        workosMocks.authenticateWithCode.mockResolvedValue({
+            user: { email: user.email, firstName: 'Managed', lastName: 'User' },
+            organizationId: undefined
+        });
+
+        const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123&state=${encodeURIComponent(state)}`, {
+            redirect: 'manual'
+        });
+
+        expect(callbackRes.status).toBe(302);
+        expect(callbackRes.headers.get('location')).toBe(`http://localhost:3003${returnTo}`);
+
+        const sessionCookie = callbackRes.headers.getSetCookie()[0]?.split(';')[0];
+        if (!sessionCookie) throw new Error('Managed callback did not set a session cookie');
+        const userRes = await api.fetch('/api/v1/user', { method: 'GET', session: sessionCookie });
+        expect(userRes.res.status).toBe(200);
+        expect(userRes.json).toMatchObject({ data: { id: user.id, email: user.email } });
+    });
+
+    it('should send a new managed user to account discovery when an unsafe destination is discarded', async () => {
+        const email = `${nanoid()}@example.com`;
+        const state = Buffer.from(JSON.stringify({ returnTo: 'https://attacker.example.com/collect' })).toString('base64');
+
+        workosMocks.authenticateWithCode.mockResolvedValue({
+            user: { email, firstName: 'Managed', lastName: 'User' },
+            organizationId: undefined
+        });
+
+        const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123&state=${encodeURIComponent(state)}`, {
+            redirect: 'manual'
+        });
+
+        expect(callbackRes.status).toBe(302);
+        expect(callbackRes.headers.get('location')).toBe('http://localhost:3003/onboarding/account-discovery');
+    });
+
+    it('should still send a new user to account discovery on the login after a destination deferred it', async () => {
+        const email = `${nanoid()}@example.com`;
+
+        workosMocks.authenticateWithCode.mockResolvedValue({
+            user: { email, firstName: 'Managed', lastName: 'User' },
+            organizationId: undefined
+        });
+
+        const state = Buffer.from(JSON.stringify({ returnTo: '/team/billing' })).toString('base64');
+        const first = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123&state=${encodeURIComponent(state)}`, {
+            redirect: 'manual'
+        });
+        expect(first.headers.get('location')).toBe('http://localhost:3003/team/billing');
+        expect((await userService.getUserByEmail(email))?.account_discovery_pending).toBe(true);
+
+        const second = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123`, { redirect: 'manual' });
+        expect(second.headers.get('location')).toBe('http://localhost:3003/onboarding/account-discovery');
     });
 
     it('should complete the pending WorkOS email verification flow and create the local user', async () => {
@@ -204,8 +302,6 @@ describe(`POST ${route}`, () => {
     });
 
     it('should challenge MFA before completing a managed auth login', async () => {
-        vi.spyOn(featureFlags.getFlags(), 'isMFAEnabled').mockResolvedValue(true);
-
         const { user } = await seeders.seedAccountEnvAndUser();
         const enrollment = (await mfaService.startEnrollment(user.id, user.email)).unwrap();
         const totp = OTPAuth.URI.parse(enrollment.otpauthUri) as OTPAuth.TOTP;
@@ -241,8 +337,6 @@ describe(`POST ${route}`, () => {
     });
 
     it('should not challenge MFA when the user has no active factor', async () => {
-        vi.spyOn(featureFlags.getFlags(), 'isMFAEnabled').mockResolvedValue(true);
-
         const { user } = await seeders.seedAccountEnvAndUser();
 
         workosMocks.authenticateWithCode.mockResolvedValue({
@@ -256,5 +350,123 @@ describe(`POST ${route}`, () => {
 
         expect(callbackRes.status).toBe(302);
         expect(callbackRes.headers.get('location')).toBe('http://localhost:3003/');
+    });
+    it('reads current ad context at Google completion and does not resend it on returning login', async () => {
+        const { envs } = await import('../../../../env.js');
+        const { productTracking } = await import('@nangohq/shared');
+        const previous = envs.SIGNUP_AD_CONTEXT_ENABLED;
+        const previousCookieName = envs.SIGNUP_AD_CONTEXT_COOKIE_NAME;
+        envs.SIGNUP_AD_CONTEXT_ENABLED = true;
+        envs.SIGNUP_AD_CONTEXT_COOKIE_NAME = 'nango_signup_ads_test';
+        const track = vi.spyOn(productTracking, 'track');
+        const email = `${nanoid()}@example.com`;
+        const now = Date.now();
+        const context = {
+            version: 1,
+            marketing: true,
+            gpc: false,
+            method: 'implied',
+            gdpr: false,
+            lgpd: false,
+            ccpa: true,
+            observedAt: now,
+            google: { clickType: 'wbraid', clickId: 'synthetic_google', clickAt: now - 1000 },
+            opprefAt: now - 60_000,
+            oppref: 'synthetic_google_flow'
+        };
+        const headers = { Cookie: `${envs.SIGNUP_AD_CONTEXT_COOKIE_NAME}=${encodeURIComponent(JSON.stringify(context))}` };
+        workosMocks.authenticateWithCode.mockResolvedValue({ user: { email, firstName: 'Ad', lastName: 'Fixture' }, organizationId: undefined });
+        try {
+            const first = await fetch(`${api.url}/api/v1/login/callback?code=synthetic_code`, { redirect: 'manual', headers });
+            expect(first.status).toBe(302);
+            expect(track.mock.calls.filter(([e]) => e.name === 'auth:account_create')).toHaveLength(1);
+            expect(track).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    name: 'auth:account_create',
+                    eventProperties: expect.objectContaining({
+                        advertising_google_click_type: 'wbraid',
+                        advertising_google_click_id: 'synthetic_google',
+                        advertising_oppref: 'synthetic_google_flow',
+                        advertising_consent_method: 'implied'
+                    })
+                })
+            );
+            const second = await fetch(`${api.url}/api/v1/login/callback?code=synthetic_code`, { redirect: 'manual', headers });
+            expect(second.status).toBe(302);
+            expect(track.mock.calls.filter(([e]) => e.name === 'auth:account_create')).toHaveLength(1);
+        } finally {
+            envs.SIGNUP_AD_CONTEXT_ENABLED = previous;
+            envs.SIGNUP_AD_CONTEXT_COOKIE_NAME = previousCookieName;
+            track.mockRestore();
+        }
+    });
+
+    describe('WorkOS organization SSO', () => {
+        function mockOrganization(organization: { id: string; name: string; external_id: string | null }) {
+            workosMocks.get.mockImplementation((path: string) => {
+                if (path !== `/organizations/${organization.id}`) throw new Error(`unexpected WorkOS call: ${path}`);
+                return Promise.resolve({ data: { object: 'organization', ...organization } });
+            });
+        }
+
+        it('should not join an account whose name matches the WorkOS organization', async () => {
+            const organizationId = `org_${nanoid()}`;
+            const organizationName = `Acme ${nanoid()}`;
+            const sameNameAccount = await seeders.createAccount();
+            await db.knex.from('_nango_accounts').where({ id: sameNameAccount.id }).update({ name: organizationName });
+
+            const email = `${nanoid()}@acme.example.com`;
+            mockOrganization({ id: organizationId, name: organizationName, external_id: null });
+            workosMocks.authenticateWithCode.mockResolvedValue({ user: { email, firstName: 'Sso', lastName: 'User' }, organizationId });
+
+            const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123`, { redirect: 'manual' });
+
+            expect(callbackRes.status).toBe(302);
+            expect(callbackRes.headers.get('location')).toBe('http://localhost:3003/signin?error=sso_organization_not_linked');
+            expect(await userService.getUserByEmail(email)).toBeNull();
+            expect(await userService.getUsersByAccountId(sameNameAccount.id)).toEqual([]);
+        });
+
+        it('should not sign up when the external ID does not match an account', async () => {
+            const organizationId = `org_${nanoid()}`;
+            const email = `${nanoid()}@acme.example.com`;
+            mockOrganization({ id: organizationId, name: 'Acme', external_id: '00000000-0000-4000-8000-000000000000' });
+            workosMocks.authenticateWithCode.mockResolvedValue({ user: { email, firstName: 'Sso', lastName: 'User' }, organizationId });
+
+            const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123`, { redirect: 'manual' });
+
+            expect(callbackRes.headers.get('location')).toBe('http://localhost:3003/signin?error=sso_organization_not_linked');
+            expect(await userService.getUserByEmail(email)).toBeNull();
+        });
+
+        it('should fail without signing up when WorkOS cannot load the organization', async () => {
+            const organizationId = `org_${nanoid()}`;
+            const email = `${nanoid()}@acme.example.com`;
+            workosMocks.get.mockRejectedValue(new Error('WorkOS unavailable'));
+            workosMocks.authenticateWithCode.mockResolvedValue({ user: { email, firstName: 'Sso', lastName: 'User' }, organizationId });
+
+            const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123`, { redirect: 'manual' });
+
+            expect(callbackRes.status).toBe(500);
+            expect(await userService.getUserByEmail(email)).toBeNull();
+        });
+
+        it('should join the account whose UUID is the WorkOS organization external ID', async () => {
+            const organizationId = `org_${nanoid()}`;
+            const linked = await seeders.createAccount();
+            // An account renamed to the organization's name must not change the outcome
+            const sameNameAccount = await seeders.createAccount();
+            await db.knex.from('_nango_accounts').where({ id: sameNameAccount.id }).update({ name: 'Acme' });
+
+            const email = `${nanoid()}@acme.example.com`;
+            mockOrganization({ id: organizationId, name: 'Acme', external_id: linked.uuid });
+            workosMocks.authenticateWithCode.mockResolvedValue({ user: { email, firstName: 'Sso', lastName: 'User' }, organizationId });
+
+            const callbackRes = await fetch(`${api.url}/api/v1/login/callback?code=oauth_code_123`, { redirect: 'manual' });
+
+            expect(callbackRes.status).toBe(302);
+            const user = await userService.getUserByEmail(email);
+            expect(user?.account_id).toBe(linked.id);
+        });
     });
 });

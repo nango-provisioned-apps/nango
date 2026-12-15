@@ -1,6 +1,7 @@
 import * as uuid from 'uuid';
 
-import { accountApiKeyScopes, Err, Ok, PBKDF2_ITERATIONS, stringToHash } from '@nangohq/utils';
+import { isAccountScopeSelector } from '@nangohq/authz';
+import { Err, Ok, PBKDF2_ITERATIONS, stringToHash } from '@nangohq/utils';
 
 import { getEncryptionManager, pbkdf2 } from '../utils/encryption.manager.js';
 import { NangoError } from '../utils/error.js';
@@ -12,14 +13,14 @@ import type { Knex } from 'knex';
 
 const CUSTOMER_KEYS_TABLE = 'customer_keys';
 const CUSTOMER_KEYS_RELATIONS_TABLE = 'customer_keys_relations';
-// Cache decrypted webhook signing key per environment. No eviction needed since rotation is not supported yet.
-const webhookSigningKeyCache = new Map<number, string>();
+const webhookSigningKeyCache = new Map<number, { key: string; committedAt: number; expiresAt: number }>();
+const WEBHOOK_SIGNING_KEY_CACHE_TTL_MS = 300_000;
 // Internal safety limits — not product constraints, just protection against unbounded key creation.
 // Can be raised without migration if needed.
 export const MAX_API_KEYS_PER_ENV = 50;
 export const MAX_API_KEYS_PER_ACCOUNT = 50;
 
-export type CustomerKeyErrorCode = 'duplicate_api_key' | 'resource_capped' | 'no_such_api_secret';
+export type CustomerKeyErrorCode = 'duplicate_api_key' | 'resource_capped' | 'no_such_api_secret' | 'no_webhook_signing_key' | 'multiple_webhook_signing_keys';
 
 export class CustomerKeyError extends Error {
     constructor(
@@ -30,7 +31,46 @@ export class CustomerKeyError extends Error {
     }
 }
 
-type AccountApiKeyMetadata = Pick<DBCustomerKey, 'id' | 'display_name' | 'scopes' | 'last_used_at' | 'created_at'>;
+/** What the audit trail needs to name a key: the public identifier and its label, never its secret. */
+export type ApiKeyRef = Pick<DBCustomerKey, 'uuid' | 'display_name'>;
+
+type EnvironmentKeyScope = {
+    type: 'environment';
+    environmentId: number;
+    accountId: number;
+};
+
+type AccountKeyScope = {
+    type: 'account';
+    accountId: number;
+};
+
+export type CustomerKeySearch =
+    | (EnvironmentKeyScope & { keyId?: never; keyUuid?: never; displayName?: string | undefined })
+    | (EnvironmentKeyScope & { keyId: number; keyUuid?: never; displayName?: never })
+    | (EnvironmentKeyScope & { keyId?: never; keyUuid: string; displayName?: never })
+    | (AccountKeyScope & { keyId?: never; keyUuid?: never })
+    | (AccountKeyScope & { keyId: number; keyUuid?: never })
+    | (AccountKeyScope & { keyId?: never; keyUuid: string });
+
+type SafeCustomerKey = Omit<
+    DBCustomerKey,
+    'secret' | 'iv' | 'tag' | 'hashed' | 'sandbox_signing_secret' | 'sandbox_signing_secret_iv' | 'sandbox_signing_secret_tag'
+>;
+
+const SAFE_CUSTOMER_KEY_COLUMNS = [
+    'id',
+    'uuid',
+    'account_id',
+    'key_type',
+    'display_name',
+    'scopes',
+    'last_used_at',
+    'expires_at',
+    'deleted_at',
+    'created_at',
+    'updated_at'
+] as const satisfies readonly (keyof SafeCustomerKey)[];
 
 class CustomerKeyService {
     private async acquireNameLock(trx: Knex, accountId: number, keyType: string): Promise<void> {
@@ -38,12 +78,38 @@ class CustomerKeyService {
         await trx.raw(`SELECT pg_advisory_xact_lock(?) as "lock_customer_key_name_${keyType}"`, [lockKey]);
     }
 
-    private activeAccountApiKeys(trx: Knex, accountId: number) {
-        return trx<DBCustomerKey>(CUSTOMER_KEYS_TABLE)
-            .where(`${CUSTOMER_KEYS_TABLE}.account_id`, accountId)
-            .where(`${CUSTOMER_KEYS_TABLE}.key_type`, 'api')
-            .whereNull(`${CUSTOMER_KEYS_TABLE}.deleted_at`)
-            .whereRaw(`EXISTS (SELECT 1 FROM unnest(COALESCE(${CUSTOMER_KEYS_TABLE}.scopes, ARRAY[]::TEXT[])) AS scope WHERE scope LIKE 'account:%')`);
+    private customerKeysQuery(trx: Knex, filter: CustomerKeySearch) {
+        let query = trx<DBCustomerKey>(CUSTOMER_KEYS_TABLE).where(`${CUSTOMER_KEYS_TABLE}.key_type`, 'api').whereNull(`${CUSTOMER_KEYS_TABLE}.deleted_at`);
+
+        switch (filter.type) {
+            case 'environment': {
+                query = query
+                    .join(CUSTOMER_KEYS_RELATIONS_TABLE, `${CUSTOMER_KEYS_RELATIONS_TABLE}.customer_key_id`, `${CUSTOMER_KEYS_TABLE}.id`)
+                    .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_type`, 'environment')
+                    .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_id`, filter.environmentId)
+                    .where(`${CUSTOMER_KEYS_TABLE}.account_id`, filter.accountId);
+                if (filter.displayName !== undefined) {
+                    query = query.where(`${CUSTOMER_KEYS_TABLE}.display_name`, filter.displayName);
+                }
+                break;
+            }
+
+            case 'account': {
+                query = query
+                    .where(`${CUSTOMER_KEYS_TABLE}.account_id`, filter.accountId)
+                    .whereRaw(`EXISTS (SELECT 1 FROM unnest(COALESCE(${CUSTOMER_KEYS_TABLE}.scopes, ARRAY[]::TEXT[])) AS scope WHERE scope LIKE 'account:%')`);
+                break;
+            }
+        }
+
+        if (filter.keyId !== undefined) {
+            query = query.where(`${CUSTOMER_KEYS_TABLE}.id`, filter.keyId);
+        }
+        if (filter.keyUuid !== undefined) {
+            query = query.where(`${CUSTOMER_KEYS_TABLE}.uuid`, filter.keyUuid);
+        }
+
+        return query;
     }
 
     /**
@@ -56,12 +122,14 @@ class CustomerKeyService {
             accountId,
             environmentId,
             displayName,
-            scopes
+            scopes,
+            expiresAt
         }: {
             accountId: number;
             environmentId?: number;
             displayName: string;
             scopes: string[];
+            expiresAt?: Date | undefined;
         }
     ): Promise<Result<DBCustomerKey>> {
         try {
@@ -88,6 +156,7 @@ class CustomerKeyService {
                 hashed: hashed.value,
                 ...sandboxSigningSecret,
                 last_used_at: null,
+                expires_at: expiresAt ?? null,
                 deleted_at: null
             } satisfies Partial<DBCustomerKey>;
 
@@ -127,7 +196,7 @@ class CustomerKeyService {
             scopes: AccountApiKeyScope[];
         }
     ): Promise<Result<DBCustomerKey>> {
-        if (scopes.length === 0 || scopes.some((scope) => !accountApiKeyScopes.includes(scope))) {
+        if (scopes.length === 0 || scopes.some((scope) => !isAccountScopeSelector(scope))) {
             return Err(new Error('Account API keys require at least one valid account scope'));
         }
 
@@ -135,13 +204,14 @@ class CustomerKeyService {
             const created = await trx.transaction(async (innerTrx) => {
                 await this.acquireNameLock(innerTrx, accountId, 'api');
 
-                const existing = await this.activeAccountApiKeys(innerTrx, accountId).select('id').where('display_name', displayName).first();
+                const accountKeyQuery = this.customerKeysQuery(innerTrx, { type: 'account', accountId });
 
+                const existing = await accountKeyQuery.clone().select('id').where('display_name', displayName).first();
                 if (existing) {
                     throw new CustomerKeyError('duplicate_api_key', { display_name: displayName });
                 }
 
-                const count = await this.activeAccountApiKeys(innerTrx, accountId).count<{ total: string }[]>('* as total').first();
+                const count = await accountKeyQuery.clone().count<{ total: string }[]>('* as total').first();
                 if (count && Number(count.total) >= MAX_API_KEYS_PER_ACCOUNT) {
                     throw new CustomerKeyError('resource_capped', { max: MAX_API_KEYS_PER_ACCOUNT });
                 }
@@ -165,12 +235,14 @@ class CustomerKeyService {
             accountId,
             environmentId,
             displayName,
-            scopes = ['environment:*']
+            scopes = ['environment:*'],
+            expiresAt
         }: {
             accountId: number;
             environmentId: number;
             displayName: string;
             scopes?: string[];
+            expiresAt?: Date | undefined;
         }
     ): Promise<Result<DBCustomerKey>> {
         try {
@@ -209,7 +281,8 @@ class CustomerKeyService {
                     accountId,
                     environmentId,
                     displayName,
-                    scopes
+                    scopes,
+                    expiresAt
                 });
                 if (inserted.isErr()) {
                     throw inserted.error;
@@ -224,22 +297,38 @@ class CustomerKeyService {
         }
     }
 
-    public async getAccountApiKeys(trx: Knex, accountId: number): Promise<Result<AccountApiKeyMetadata[]>> {
+    /**
+     * Looks up customer keys by account or environment scope, optionally narrowed to a specific
+     * key (`keyId`/`keyUuid`) or display name. Sensitive fields are replaced with placeholders unless `withSecrets` is set.
+     */
+    public async search(
+        trx: Knex,
+        filter: CustomerKeySearch,
+        { withSecrets }: { withSecrets: boolean } = { withSecrets: false }
+    ): Promise<Result<DBCustomerKey[]>> {
         try {
-            const rows = await this.activeAccountApiKeys(trx, accountId)
-                .select('id', 'display_name', 'scopes', 'last_used_at', 'created_at')
-                .orderBy('display_name', 'asc');
+            const query = this.customerKeysQuery(trx, filter).orderBy(`${CUSTOMER_KEYS_TABLE}.display_name`, 'asc');
 
-            return Ok(rows);
-        } catch (err) {
-            return Err(err);
-        }
-    }
+            if (withSecrets) {
+                const rows = await query.select<DBCustomerKey[]>(`${CUSTOMER_KEYS_TABLE}.*`);
+                const decrypted = rows.map(
+                    (row) => getEncryptionManager().decryptAPISecret(row as Parameters<EncryptionManager['decryptAPISecret']>[0]) as DBCustomerKey
+                );
+                return Ok(decrypted);
+            }
 
-    public async getAccountApiKeyDisplayName(trx: Knex, keyId: number, accountId: number): Promise<Result<string | undefined>> {
-        try {
-            const row = await this.activeAccountApiKeys(trx, accountId).select('display_name').where(`${CUSTOMER_KEYS_TABLE}.id`, keyId).first();
-            return Ok(row?.display_name);
+            const rows = await query.select<SafeCustomerKey[]>(SAFE_CUSTOMER_KEY_COLUMNS.map((column) => `${CUSTOMER_KEYS_TABLE}.${column}`));
+            const withPlaceholders = rows.map((row) => ({
+                ...row,
+                secret: '',
+                iv: '',
+                tag: '',
+                hashed: '',
+                sandbox_signing_secret: null,
+                sandbox_signing_secret_iv: null,
+                sandbox_signing_secret_tag: null
+            }));
+            return Ok(withPlaceholders);
         } catch (err) {
             return Err(err);
         }
@@ -249,18 +338,22 @@ class CustomerKeyService {
         trx: Knex,
         {
             accountId,
-            environmentId
+            environmentId,
+            secret: plainText = uuid.v4()
         }: {
             accountId: number;
             environmentId: number;
+            secret?: string;
         }
     ): Promise<Result<DBCustomerKey>> {
-        try {
-            const plainText = uuid.v4();
+        if (plainText.trim().length === 0) {
+            return Err(new Error('Webhook signing key cannot be blank'));
+        }
 
+        try {
             const hashed = await this.hashSecret(plainText);
             if (hashed.isErr()) {
-                throw hashed.error;
+                return Err(hashed.error);
             }
 
             const customerKey = {
@@ -282,7 +375,7 @@ class CustomerKeyService {
 
             const [created] = await trx<DBCustomerKey>(CUSTOMER_KEYS_TABLE).insert(encrypted).returning('*');
             if (!created) {
-                throw new NangoError('impossible_condition');
+                return Err(new NangoError('impossible_condition'));
             }
 
             await trx<DBCustomerKeyRelation>(CUSTOMER_KEYS_RELATIONS_TABLE).insert({
@@ -298,49 +391,110 @@ class CustomerKeyService {
         }
     }
 
-    public async getApiKeysByEnv(trx: Knex, envId: number): Promise<Result<DBCustomerKey[]>> {
-        try {
-            const rows = await trx<DBCustomerKey>(CUSTOMER_KEYS_TABLE)
-                .select(`${CUSTOMER_KEYS_TABLE}.*`)
-                .join(CUSTOMER_KEYS_RELATIONS_TABLE, `${CUSTOMER_KEYS_RELATIONS_TABLE}.customer_key_id`, `${CUSTOMER_KEYS_TABLE}.id`)
-                .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_type`, 'environment')
-                .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_id`, envId)
-                .where(`${CUSTOMER_KEYS_TABLE}.key_type`, 'api')
-                .whereNull(`${CUSTOMER_KEYS_TABLE}.deleted_at`)
-                .orderBy(`${CUSTOMER_KEYS_TABLE}.display_name`, 'asc');
+    private webhookSigningKeyForEnv(trx: Knex, envId: number) {
+        return trx<DBCustomerKey>(CUSTOMER_KEYS_TABLE)
+            .select(`${CUSTOMER_KEYS_TABLE}.*`)
+            .join(CUSTOMER_KEYS_RELATIONS_TABLE, `${CUSTOMER_KEYS_RELATIONS_TABLE}.customer_key_id`, `${CUSTOMER_KEYS_TABLE}.id`)
+            .where(`${CUSTOMER_KEYS_TABLE}.key_type`, 'webhook_signing')
+            .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_type`, 'environment')
+            .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_id`, envId)
+            .whereNull(`${CUSTOMER_KEYS_TABLE}.deleted_at`);
+    }
 
-            const decrypted = rows.map(
-                (row) => getEncryptionManager().decryptAPISecret(row as Parameters<EncryptionManager['decryptAPISecret']>[0]) as DBCustomerKey
-            );
-            return Ok(decrypted);
+    private cacheWebhookSigningKey(envId: number, key: string, updatedAt: Date): string {
+        const existing = webhookSigningKeyCache.get(envId);
+        const committedAt = updatedAt.getTime();
+        if (existing && existing.expiresAt > Date.now() && existing.committedAt > committedAt) {
+            return existing.key;
+        }
+
+        webhookSigningKeyCache.set(envId, { key, committedAt, expiresAt: Date.now() + WEBHOOK_SIGNING_KEY_CACHE_TTL_MS });
+        return key;
+    }
+
+    private async readWebhookSigningKey(trx: Knex, envId: number): Promise<{ key: string; updatedAt: Date }> {
+        const row = await this.webhookSigningKeyForEnv(trx, envId).first();
+
+        if (!row) {
+            throw new NangoError('no_webhook_signing_key', { environment_id: envId });
+        }
+
+        const decrypted = getEncryptionManager().decryptAPISecret(row as Parameters<EncryptionManager['decryptAPISecret']>[0]) as DBCustomerKey;
+        return { key: decrypted.secret, updatedAt: row.updated_at };
+    }
+
+    public async getWebhookSigningKeyForEnv(trx: Knex, envId: number): Promise<Result<string>> {
+        const cached = webhookSigningKeyCache.get(envId);
+        if (cached && cached.expiresAt > Date.now()) {
+            return Ok(cached.key);
+        }
+
+        try {
+            const { key, updatedAt } = await this.readWebhookSigningKey(trx, envId);
+            return Ok(this.cacheWebhookSigningKey(envId, key, updatedAt));
         } catch (err) {
             return Err(err);
         }
     }
 
-    public async getWebhookSigningKeyForEnv(trx: Knex, envId: number): Promise<Result<string>> {
-        const cached = webhookSigningKeyCache.get(envId);
-        if (cached) {
-            return Ok(cached);
+    public async getUncachedWebhookSigningKeyForEnv(trx: Knex, envId: number): Promise<Result<string>> {
+        try {
+            const { key } = await this.readWebhookSigningKey(trx, envId);
+            return Ok(key);
+        } catch (err) {
+            return Err(err);
+        }
+    }
+
+    /**
+     * Replaces the environment's webhook signing key with the supplied key or a generated one and returns it in plain text.
+     * Callers in other processes keep signing with the previous key until their cache entry expires.
+     */
+    public async rotateWebhookSigningKey(trx: Knex, envId: number, plainText = uuid.v4()): Promise<Result<string>> {
+        if (plainText.trim().length === 0) {
+            return Err(new Error('Webhook signing key cannot be blank'));
         }
 
         try {
-            const row = await trx<DBCustomerKey>(CUSTOMER_KEYS_TABLE)
-                .select(`${CUSTOMER_KEYS_TABLE}.*`)
-                .join(CUSTOMER_KEYS_RELATIONS_TABLE, `${CUSTOMER_KEYS_RELATIONS_TABLE}.customer_key_id`, `${CUSTOMER_KEYS_TABLE}.id`)
-                .where(`${CUSTOMER_KEYS_TABLE}.key_type`, 'webhook_signing')
-                .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_type`, 'environment')
-                .where(`${CUSTOMER_KEYS_RELATIONS_TABLE}.entity_id`, envId)
-                .whereNull(`${CUSTOMER_KEYS_TABLE}.deleted_at`)
-                .first();
-
-            if (!row) {
-                throw new NangoError('no_webhook_signing_key', { environment_id: envId });
+            const hashed = await this.hashSecret(plainText);
+            if (hashed.isErr()) {
+                throw hashed.error;
             }
 
-            const decrypted = getEncryptionManager().decryptAPISecret(row as Parameters<EncryptionManager['decryptAPISecret']>[0]) as DBCustomerKey;
-            webhookSigningKeyCache.set(envId, decrypted.secret);
-            return Ok(decrypted.secret);
+            const encrypted = getEncryptionManager().encryptAPISecret({ secret: plainText, iv: '', tag: '' } as Parameters<
+                EncryptionManager['encryptAPISecret']
+            >[0]);
+
+            const committedAt = await trx.transaction(async (innerTrx) => {
+                const existing = await this.webhookSigningKeyForEnv(innerTrx, envId).forUpdate(CUSTOMER_KEYS_TABLE);
+                const current = existing[0];
+                if (!current) {
+                    throw new CustomerKeyError('no_webhook_signing_key', { environmentId: envId });
+                }
+                if (existing.length > 1) {
+                    throw new CustomerKeyError('multiple_webhook_signing_keys', { environmentId: envId });
+                }
+
+                const updated = await innerTrx<DBCustomerKey>(CUSTOMER_KEYS_TABLE)
+                    .where({ id: current.id })
+                    .update({
+                        secret: encrypted.secret,
+                        iv: encrypted.iv,
+                        tag: encrypted.tag,
+                        hashed: hashed.value,
+                        updated_at: innerTrx.raw('clock_timestamp()') as unknown as Date
+                    })
+                    .returning('updated_at');
+
+                const row = updated[0];
+                if (updated.length !== 1 || !row) {
+                    throw new CustomerKeyError('no_webhook_signing_key', { environmentId: envId });
+                }
+                return row.updated_at;
+            });
+
+            this.cacheWebhookSigningKey(envId, plainText, committedAt);
+            return Ok(plainText);
         } catch (err) {
             return Err(err);
         }
@@ -439,9 +593,7 @@ class CustomerKeyService {
 
     public async deleteAccountApiKey(trx: Knex, keyId: number, accountId: number): Promise<Result<void>> {
         try {
-            const updated = await this.activeAccountApiKeys(trx, accountId)
-                .where(`${CUSTOMER_KEYS_TABLE}.id`, keyId)
-                .update({ deleted_at: trx.fn.now() as unknown as Date });
+            const updated = await this.customerKeysQuery(trx, { type: 'account', accountId, keyId }).update({ deleted_at: trx.fn.now() as unknown as Date });
             if (updated === 0) {
                 return Err(new CustomerKeyError('no_such_api_secret', { id: keyId }));
             }

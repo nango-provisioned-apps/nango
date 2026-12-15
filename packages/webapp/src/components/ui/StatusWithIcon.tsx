@@ -1,7 +1,8 @@
 import { cva } from 'class-variance-authority';
 
+import { Tooltip, TooltipContent, TooltipTrigger } from '@nangohq/design-system';
+
 import { cn } from '@/utils/utils';
-import { Tooltip, TooltipContent, TooltipTrigger } from './Tooltip';
 
 import type { VariantProps } from 'class-variance-authority';
 
@@ -36,7 +37,7 @@ export const StatusWithIcon: React.FC<StatusWithIconProps> = ({ variant, classNa
         return (
             <Tooltip>
                 <TooltipTrigger asChild>{status}</TooltipTrigger>
-                <TooltipContent side="bottom" align="center" className="pointer-events-auto">
+                <TooltipContent side="bottom" align="center">
                     {tooltipContent}
                 </TooltipContent>
             </Tooltip>

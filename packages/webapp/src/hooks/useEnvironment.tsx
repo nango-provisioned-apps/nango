@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { APIError, apiFetch } from '../utils/api';
 import { metaQueryKey } from './useMeta';
 
-import type { GetEnvironment, PatchEnvironment, PatchWebhook, PostEnvironment, PostEnvironmentVariables } from '@nangohq/types';
+import type { GetEnvironment, PatchEnvironment, PatchWebhook, PostEnvironment, PostEnvironmentVariables, PostRotateWebhookSigningKey } from '@nangohq/types';
 
 export const environmentQueryKey = (env: string) => [env, 'environment'] as const;
 
@@ -68,6 +68,27 @@ export function usePatchWebhook(env: string) {
     });
 }
 
+export function usePostRotateWebhookSigningKey(env: string) {
+    const queryClient = useQueryClient();
+    return useMutation<PostRotateWebhookSigningKey['Success'], APIError>({
+        mutationFn: async () => {
+            const res = await apiFetch(`/api/v1/environment/webhook-signing-key/rotate?env=${env}`, {
+                method: 'POST'
+            });
+
+            const json = (await res.json()) as PostRotateWebhookSigningKey['Reply'];
+            if (!res.ok || 'error' in json) {
+                throw new APIError({ res, json });
+            }
+
+            return json;
+        },
+        onSuccess: async () => {
+            await queryClient.invalidateQueries({ queryKey: environmentQueryKey(env) });
+        }
+    });
+}
+
 export function usePostVariables(env: string) {
     const queryClient = useQueryClient();
     return useMutation<PostEnvironmentVariables['Success'], APIError, PostEnvironmentVariables['Body']>({
@@ -113,7 +134,6 @@ export function usePostEnvironment() {
 }
 
 export function useDeleteEnvironment(env: string) {
-    const queryClient = useQueryClient();
     return useMutation<undefined, APIError>({
         mutationFn: async () => {
             const res = await apiFetch(`/api/v1/environments?env=${env}`, {
@@ -121,12 +141,9 @@ export function useDeleteEnvironment(env: string) {
             });
 
             if (!res.ok) {
-                const json = (await res.json()) as Record<string, unknown>;
+                const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
                 throw new APIError({ res, json });
             }
-        },
-        onSuccess: async () => {
-            await queryClient.invalidateQueries({ queryKey: metaQueryKey });
         }
     });
 }

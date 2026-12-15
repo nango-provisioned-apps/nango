@@ -48,3 +48,54 @@ export const Default: Story = {
         </div>
     )
 };
+
+export const Selected: Story = {
+    render: () => (
+        <div className="flex flex-wrap gap-4">
+            <div className="w-72">
+                <Card>
+                    <CardHeader>
+                        <CardTitle>Starter</CardTitle>
+                        <CardDescription>$50/mo</CardDescription>
+                    </CardHeader>
+                    <CardFooter>
+                        <Button variant="secondary" size="md">
+                            Upgrade
+                        </Button>
+                    </CardFooter>
+                </Card>
+            </div>
+            <div className="w-72">
+                <Card selected>
+                    <CardHeader>
+                        <CardTitle>Growth</CardTitle>
+                        <CardDescription>$500/mo</CardDescription>
+                    </CardHeader>
+                    <CardFooter>
+                        <Button disabled variant="secondary" size="md">
+                            Current plan
+                        </Button>
+                    </CardFooter>
+                </Card>
+            </div>
+        </div>
+    )
+};
+
+export const Danger: Story = {
+    render: () => (
+        <div className="w-96">
+            <Card variant="danger">
+                <CardHeader>
+                    <CardTitle>Danger zone</CardTitle>
+                    <CardDescription>Deleting an environment can&apos;t be undone.</CardDescription>
+                </CardHeader>
+                <CardFooter>
+                    <Button variant="danger" size="md">
+                        Delete
+                    </Button>
+                </CardFooter>
+            </Card>
+        </div>
+    )
+};

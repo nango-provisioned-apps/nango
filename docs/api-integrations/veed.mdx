@@ -16,13 +16,13 @@ Connect to VEED with Nango and see data flow in 2 minutes. VEED's AI video model
     Go to [Connections](https://app.nango.dev/dev/connections) -> _Add Test Connection_. Enter your fal.ai API key, then save.
     </Step>
     <Step title="Call the VEED API">
-    Let's submit your first request to the VEED Fabric 1.0 model (lip sync). Replace the placeholders below with your [secret key](https://app.nango.dev/dev/environment-settings), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
+    Let's submit your first request to the VEED Fabric 1.0 model (lip sync). Replace the placeholders below with your [Environment API key](/reference/backend/http-api/api-keys), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
     <Tabs>
         <Tab title="cURL">
 
             ```bash
             curl "https://api.nango.dev/proxy/fabric-1.0" \
-              -H "Authorization: Bearer <NANGO-SECRET-KEY>" \
+              -H "Authorization: Bearer <NANGO-API-KEY>" \
               -H "Provider-Config-Key: <INTEGRATION-ID>" \
               -H "Connection-Id: <CONNECTION-ID>" \
               -H "Content-Type: application/json" \
@@ -42,7 +42,7 @@ Connect to VEED with Nango and see data flow in 2 minutes. VEED's AI video model
         ```typescript
         import { Nango } from '@nangohq/node';
 
-        const nango = new Nango({ secretKey: '<NANGO-SECRET-KEY>' });
+        const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
         const res = await nango.post({
             endpoint: '/fabric-1.0',
@@ -62,13 +62,13 @@ Connect to VEED with Nango and see data flow in 2 minutes. VEED's AI video model
     </Tabs>
     This queues the job and returns a `request_id`. Poll `/requests/{request_id}/status` and fetch `/requests/{request_id}` through the same proxy once it completes.
 
-    Or fetch credentials with the [Node SDK](/reference/sdks/node#get-a-connection-with-credentials) or [API](/reference/api/connection/get).
+    Or fetch credentials with the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
     ✅ You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
 
     <Step title="Implement Nango in your app">
-        Follow our [Auth implementation guide](/guides/auth/auth-guide) to integrate Nango in your app.
+        Follow our [Auth implementation guide](/guides/auth/overview) to integrate Nango in your app.
 
         To obtain an API key, follow the setup guide linked below.
     </Step>
@@ -83,9 +83,9 @@ Generate a fal.ai API key and connect it to Nango
 
 Official docs: [VEED on fal.ai](https://fal.ai/models/veed)
 
-## 🧩 Pre-built syncs & actions for VEED
+## 🧩 Pre-built syncs & tools for VEED
 
-Enable them in your dashboard. Extend and customize to fit your needs.
+Explore Nango-provided tools in your dashboard. Extend and customize them to fit your needs.
 
 import PreBuiltUseCases from "/snippets/generated/veed/PreBuiltUseCases.mdx"
 

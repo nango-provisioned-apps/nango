@@ -1,7 +1,8 @@
 import * as z from 'zod';
 
+import { getFlags } from '@nangohq/feature-flags';
 import { connectionService, connectionTagsSchema } from '@nangohq/shared';
-import { zodErrorToHTTP } from '@nangohq/utils';
+import { metrics, zodErrorToHTTP } from '@nangohq/utils';
 
 import { connectionSimpleToPublicApi } from '../../formatters/connection.js';
 import { asyncWrapperWithEnvironment } from '../../utils/asyncWrapper.js';
@@ -31,8 +32,18 @@ export const getPublicConnections = asyncWrapperWithEnvironment<GetPublicConnect
         return;
     }
 
-    const { environment } = res.locals;
+    const { account, environment } = res.locals;
     const queryParam = queryParamValues.data;
+
+    if (queryParam.search) {
+        if (!(await getFlags().isConnectionsSearchParamEnabled(account.uuid))) {
+            res.status(400).send({
+                error: { code: 'feature_disabled', message: 'The `search` query param is deprecated and no longer available for this account' }
+            });
+            return;
+        }
+        metrics.increment(metrics.Types.CONNECTIONS_SEARCH_PARAM_USED, 1, { accountId: account.id });
+    }
 
     const connections = await connectionService.listConnections({
         environmentId: environment.id,

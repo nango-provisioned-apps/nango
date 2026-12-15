@@ -7,6 +7,7 @@ import { getProvidersUrl } from '@nangohq/shared';
 import { Err, Ok, stringifyError } from '@nangohq/utils';
 
 import { envs } from '../env.js';
+import { mintRunnerAuthEnv } from '../internal-auth.js';
 import { logger } from '../logger.js';
 import { notifyOnIdle } from './runner.js';
 
@@ -42,7 +43,7 @@ export const localNodeProvider: NodeProvider = {
             const childProcess = spawn(cmd, cmdOptions, {
                 stdio: [null, null, null],
                 env: {
-                    ...process.env,
+                    ...(await envForRunnerProcess(node.id)),
                     RUNNER_NODE_ID: node.id.toString(),
                     RUNNER_URL: `http://localhost:${port}`,
                     IDLE_MAX_DURATION_MS: '0',
@@ -102,3 +103,21 @@ export const localNodeProvider: NodeProvider = {
         return waitUntilHealthy({ url: `${opts.url}/health`, timeoutMs: opts.timeoutMs });
     }
 };
+
+const RUNNER_STRIPPED_ENV = [
+    'NANGO_INTERNAL_AUTH_TOKEN',
+    'NANGO_INTERNAL_AUTH_SIGNING_KEY',
+    'NANGO_INTERNAL_AUTH_JOBS_PRIVATE_KEY',
+    'NANGO_INTERNAL_AUTH_JOBS_KEY_ID',
+    'NANGO_INTERNAL_AUTH_SERVER_PRIVATE_KEY',
+    'NANGO_INTERNAL_AUTH_SERVER_KEY_ID',
+    'NANGO_INTERNAL_AUTH_SERVER_PUBLIC_KEYS'
+] as const;
+
+export async function envForRunnerProcess(nodeId: number, parentEnv: NodeJS.ProcessEnv = process.env): Promise<NodeJS.ProcessEnv> {
+    const env = { ...parentEnv };
+    for (const key of RUNNER_STRIPPED_ENV) {
+        delete env[key];
+    }
+    return { ...env, ...(await mintRunnerAuthEnv(nodeId)) };
+}

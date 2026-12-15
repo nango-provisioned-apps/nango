@@ -1,5 +1,5 @@
 import type { SerializedAuditEvent } from '../audit-trail/event.js';
-import type { FunctionRuntime } from '../runner/sdk.js';
+import type { FunctionRuntime } from '../runner/runtime.js';
 import type { DBTeam } from '../team/db.js';
 import type { DBUser } from '../user/db.js';
 
@@ -24,6 +24,7 @@ export type LambdaKeepWarmInvokeEvent = EventBase<
         accountId: number;
         environmentId: number;
         provisionedConcurrency: number;
+        agentSessionId?: string | undefined;
     }
 >;
 
@@ -118,7 +119,7 @@ export type UsageFunctionExecutionsEvent = UsageEventBase<
     {
         value: number;
         properties: {
-            type: 'sync' | 'action' | 'webhook' | 'on-event';
+            type: 'function' | 'sync' | 'action' | 'webhook' | 'on-event';
             success: boolean;
             functionName: string;
             runtime: FunctionRuntime | undefined;
@@ -155,6 +156,16 @@ export type UsageWebhookForwardEvent = UsageEventBase<
     }
 >;
 
+export type UsageToolCallsEvent = UsageEventBase<
+    'usage.tool_calls',
+    {
+        value: number;
+        properties: {
+            toolName: 'nango_tool_search' | 'nango_create_connection';
+        };
+    }
+>;
+
 export type DataTransferCallsite =
     | 'credential_test_hook'
     | 'credential_verification_hook'
@@ -162,6 +173,8 @@ export type DataTransferCallsite =
     | 'webhook_forward'
     | 'proxy'
     | 'uncontrolled_fetch'
+    | 'persist_customer_logs'
+    | 'persist_system_logs'
     | 'persist_logs'
     | 'persist_records'
     | 'get_/records'
@@ -196,4 +209,5 @@ export type UsageEvent = EnforceUsageEventBase<
     | UsageProxyEvent
     | UsageWebhookForwardEvent
     | UsageDataTransferEvent
+    | UsageToolCallsEvent
 >;

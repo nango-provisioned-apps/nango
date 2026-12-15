@@ -1,25 +1,32 @@
 ---
 name: creating-integration-docs
-description: Use when adding documentation for a new Nango integration - creates main page, setup guide, and updates docs.json and providers.yaml following established patterns
+description: Use when adding or editing Nango integration documentation - creates and maintains integration pages, setup guides, connect guides, navigation, and provider metadata following established patterns
 ---
 
 # Creating Integration Documentation
 
 ## Overview
 
-Create documentation for new Nango integrations following the established structure: main integration page with 4-step quickstart, separate setup guide, and proper configuration in docs.json and providers.yaml.
+Create and maintain Nango integration documentation following the established structure: main integration page with 4-step quickstart, separate setup guide, optional connect guide, and proper configuration in docs.json and providers.yaml.
 
 ## When to Use
 
 - Adding documentation for a brand new integration
 - Creating docs for an integration that doesn't exist yet
 - User asks to "add docs for [integration]" or "create documentation for [integration]"
+- Editing an existing integration's main page, setup guide, or connect guide
 
 ## When NOT to Use
 
-- Migrating existing docs (use nango-docs-migrator agent instead)
-- Editing existing integration docs
 - General documentation changes
+
+## Docs Conventions
+
+`docs/AGENTS.md` is the source of truth for site-wide docs conventions and applies to every page this skill creates or edits. The rules that bite most often on integration pages:
+
+- **Start body headings at H2** — the frontmatter `title` is the page's only H1, so `connect.mdx` and setup guides open at `## Overview`, never `# Overview`.
+- **Sentence case** for titles, sidebar titles, and headings.
+- **Run `mintlify broken-links` from `docs/`** after any change to headings, page paths, or internal links, and confirm `success no broken links found`.
 
 ## Quick Reference
 
@@ -68,13 +75,13 @@ Connect to [Integration Name] with Nango and see data flow in 2 minutes.
     Go to [Connections](https://app.nango.dev/dev/connections) -> _Add Test Connection_ -> _Authorize_, then log in to [Integration Name]. Later, you'll let your users do the same directly from your app.
     </Step>
     <Step title="Call the [Integration Name] API">
-    Let's make your first request to the [Integration Name] API. Replace the placeholders below with your [secret key](https://app.nango.dev/dev/environment-settings), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
+    Let's make your first request to the [Integration Name] API. Replace the placeholders below with your [Environment API key](/reference/backend/http-api/api-keys), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
     <Tabs>
         <Tab title="cURL">
 
             ```bash
             curl "https://api.nango.dev/proxy/[example-endpoint]" \
-              -H "Authorization: Bearer <NANGO-SECRET-KEY>" \
+              -H "Authorization: Bearer <NANGO-API-KEY>" \
               -H "Provider-Config-Key: <INTEGRATION-ID>" \
               -H "Connection-Id: <CONNECTION-ID>"
             ```
@@ -88,7 +95,7 @@ Connect to [Integration Name] with Nango and see data flow in 2 minutes.
         ```typescript
         import { Nango } from '@nangohq/node';
 
-        const nango = new Nango({ secretKey: '<NANGO-SECRET-KEY>' });
+        const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
         const res = await nango.get({
             endpoint: '/[example-endpoint]',
@@ -102,7 +109,7 @@ Connect to [Integration Name] with Nango and see data flow in 2 minutes.
 
 
     </Tabs>
-    Or fetch credentials with the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connection/get).
+    Or fetch credentials with the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
     ✅ You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
@@ -110,7 +117,7 @@ Connect to [Integration Name] with Nango and see data flow in 2 minutes.
     <Step title="Implement Nango in your app">
         Follow our [quickstart](/getting-started/quickstart) to integrate Nango in your app.
 
-        To obtain your own production credentials, follow the setup guide linked below.
+        To obtain your own credentials, follow the setup guide linked below.
     </Step>
 </Steps>
 
@@ -123,9 +130,9 @@ Register an OAuth app with [Integration Name] and obtain credentials to connect 
 
 Official docs: [[Integration Name] API docs]([API_DOCS_URL])
 
-## 🧩 Pre-built syncs & actions for [Integration Name]
+## 🧩 Pre-built syncs & tools for [Integration Name]
 
-Enable them in your dashboard. [Extend and customize](/implementation-guides/platform/functions/customize-template) to fit your needs.
+Enable them in your dashboard. [Extend and customize](/guides/platform/functions/functions-guide#extend-a-template) to fit your needs.
 
 import PreBuiltUseCases from "/snippets/generated/[slug]/PreBuiltUseCases.mdx"
 
@@ -133,6 +140,8 @@ import PreBuiltUseCases from "/snippets/generated/[slug]/PreBuiltUseCases.mdx"
 
 ---
 ```
+
+**Nango-managed OAuth apps:** Nango-managed OAuth apps are production-ready. Never describe them as "test" apps, "for testing only", or something to replace before going live, and don't call your own credentials "production credentials". Link to [Nango-managed OAuth apps](/guides/auth/overview#nango-managed-oauth-apps) for the tradeoffs instead of restating them. ("Production credentials" is fine when the provider itself issues separate sandbox and production credentials, as athenahealth does.) Only say an API has a Nango-managed OAuth app if it appears in the list under [APIs with a Nango-managed OAuth app](/guides/auth/overview#apis-with-a-nango-managed-oauth-app). If it does, add the standard `<Note>` to the "Create the integration" step. Also change the "Implement Nango in your app" step's last line to "To use your own OAuth app instead of the Nango-managed one, follow the setup guide linked below." If it doesn't, say so and point to the setup guide. To add an API to that list, set `nango_managed_app: true` in `packages/providers/providers.yaml`; the list is generated.
 
 ### Setup Guide
 
@@ -179,9 +188,9 @@ For more details, see [[Integration Name]'s OAuth documentation]([OAUTH_DOCS_URL
 **Path:** `snippets/generated/[slug]/PreBuiltUseCases.mdx`
 
 ```mdx
-_No pre-built syncs or actions available yet._
+_No pre-built syncs or tools available yet._
 
-<Tip>Not seeing the integration you need? [Build your own](https://nango.dev/docs/guides/functions/functions-guide) independently.</Tip>
+<Tip>Not seeing the integration you need? [Build your own](https://nango.dev/docs/guides/platform/functions/functions-guide) independently.</Tip>
 ```
 
 ## Configuration Updates

@@ -1,6 +1,9 @@
-import { ConditionalTooltip } from '@/components/patterns/ConditionalTooltip';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/Select';
-import { StyledLink } from '@/components/ui/StyledLink';
+import { ArrowUpRight } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/Select';
+import { SELF_HOSTED_UPGRADE_URL } from '@/hooks/usePlan';
+import { globalEnv } from '@/utils/env';
 
 import type { Role } from '@nangohq/types';
 
@@ -18,41 +21,63 @@ export const RoleSelect: React.FC<{
     value: Role;
     onChange: (value: Role) => void;
     hasRBAC?: boolean;
-}> = ({ value, onChange, hasRBAC = true }) => {
+    triggerClassName?: string;
+}> = ({ value, onChange, hasRBAC = true, triggerClassName = 'w-40' }) => {
+    const navigate = useNavigate();
+
     return (
-        <Select value={value} onValueChange={(v) => onChange(v as Role)}>
-            <SelectTrigger className="w-40">
+        <Select
+            value={value}
+            onValueChange={(nextValue) => {
+                if (nextValue === 'upgrade-rbac') {
+                    if (globalEnv.isHosted) {
+                        window.open(SELF_HOSTED_UPGRADE_URL, '_blank', 'noopener,noreferrer');
+                    } else {
+                        void navigate('/team/billing#plans');
+                    }
+                    return;
+                }
+
+                onChange(nextValue as Role);
+            }}
+        >
+            <SelectTrigger className={triggerClassName}>
                 <SelectValue placeholder="Select a role">{roles.find((r) => r.value === value)?.label}</SelectValue>
             </SelectTrigger>
-            <SelectContent align="end" className="p-0 max-w-71">
+            <SelectContent align="start" className="p-0">
                 {roles.map(({ value: v, label, description }) => {
                     const locked = !hasRBAC && v !== 'administrator';
                     return (
-                        <ConditionalTooltip
-                            key={v}
-                            condition={locked}
-                            contentClassName="pointer-events-auto"
-                            content={
-                                <span>
-                                    RBAC is only available for &apos;Growth&apos; plans.{' '}
-                                    <StyledLink to={`/team/billing#plans`} className="text-s">
-                                        Upgrade
-                                    </StyledLink>
-                                </span>
-                            }
-                            asChild
-                        >
-                            <span className="block">
-                                <SelectItem value={v} className="h-fit p-2" disabled={locked}>
-                                    <div className="flex flex-col gap-1">
-                                        <span className="text-text-strong text-body-medium-regular">{label}</span>
-                                        <p className="text-text-secondary text-body-small-regular">{description}</p>
-                                    </div>
-                                </SelectItem>
-                            </span>
-                        </ConditionalTooltip>
+                        <SelectItem key={v} value={v} className="h-fit p-2 pr-6" disabled={locked}>
+                            <div className="flex min-w-0 flex-col gap-1">
+                                <span className="text-text-strong text-body-medium-regular">{label}</span>
+                                <p className="text-text-secondary text-body-small-regular whitespace-normal">{description}</p>
+                            </div>
+                        </SelectItem>
                     );
                 })}
+                {!hasRBAC && (
+                    <>
+                        <SelectSeparator />
+                        <SelectItem value="upgrade-rbac" className="h-fit p-2 pr-6">
+                            <span className="text-text-secondary text-body-small-regular whitespace-normal">
+                                {globalEnv.isHosted ? (
+                                    <>
+                                        Support and Contributor roles need Enterprise or Nango Cloud.{' '}
+                                        <span className="text-text-link inline-flex items-center gap-0.5">
+                                            Contact us
+                                            <ArrowUpRight className="size-3.5" />
+                                        </span>
+                                    </>
+                                ) : (
+                                    <>
+                                        Add the <span className="text-text-link">Growth add-on</span> to use Support and Contributor roles.
+                                    </>
+                                )}
+                            </span>
+                        </SelectItem>
+                    </>
+                )}
             </SelectContent>
         </Select>
     );

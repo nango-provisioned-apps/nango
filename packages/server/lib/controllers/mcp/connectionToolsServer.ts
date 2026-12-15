@@ -1,19 +1,23 @@
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Server } from '@modelcontextprotocol/server';
 import tracer from 'dd-trace';
 
-import { defaultOperationExpiration, logContextGetter, OtlpSpan } from '@nangohq/logs';
-import { configService, getActionsByProviderConfigKey } from '@nangohq/shared';
-import { Err, metrics, Ok, truncateJson } from '@nangohq/utils';
+import { configService, functionLookupService } from '@nangohq/shared';
+import { Err, metrics, Ok } from '@nangohq/utils';
 
-import { envs } from '../../env.js';
-import { getOrchestrator } from '../../utils/utils.js';
+import { executeAction } from '../../services/action.service.js';
+import { mcpToolError, safeFailureDetail } from './utils.js';
 
-import type { CallToolRequest, CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolRequest, CallToolResult, Tool } from '@modelcontextprotocol/server';
 import type { Config } from '@nangohq/shared';
-import type { DBConnectionDecrypted, DBEnvironment, DBSyncConfig, DBTeam, Result } from '@nangohq/types';
+import type { DBConnectionDecrypted, DBEnvironment, DBTeam, ListedNangoActionFunction, Result } from '@nangohq/types';
 import type { Span } from 'dd-trace';
 import type { JSONSchema7 } from 'json-schema';
+
+type ConnectionToolErrorCode = 'tool_not_available' | 'tool_failed' | 'internal_error';
+
+function connectionToolError(message: string, code: ConnectionToolErrorCode, integrationId: string): CallToolResult {
+    return mcpToolError(message, { code, integrationId });
+}
 
 export async function createConnectionToolsMcpServer(
     account: DBTeam,
@@ -39,9 +43,13 @@ export async function createConnectionToolsMcpServer(
         return Err(new Error(`Provider config ${providerConfigKey} not found`));
     }
 
-    const actions = await getActionsForProvider(environment, providerConfig);
+    const actionsResult = await functionLookupService.listActions({ environmentId: environment.id, providerConfigKey });
+    if (actionsResult.isErr()) {
+        return Err(actionsResult.error);
+    }
+    const { actions } = actionsResult.value;
 
-    server.setRequestHandler(ListToolsRequestSchema, () => {
+    server.setRequestHandler('tools/list', () => {
         return {
             tools: actions.flatMap((action) => {
                 if (!action.enabled) {
@@ -54,17 +62,13 @@ export async function createConnectionToolsMcpServer(
         };
     });
 
-    server.setRequestHandler(CallToolRequestSchema, callToolRequestHandler(actions, account, environment, connection, providerConfig));
+    server.setRequestHandler('tools/call', callToolRequestHandler(actions, account, environment, connection, providerConfig));
 
     return Ok(server);
 }
 
-async function getActionsForProvider(environment: DBEnvironment, providerConfig: Config): Promise<DBSyncConfig[]> {
-    return getActionsByProviderConfigKey(environment.id, providerConfig.unique_key);
-}
-
-function actionToTool(action: DBSyncConfig): Tool | null {
-    let inputSchema = action.input ? (action.models_json_schema?.definitions?.[action.input] as JSONSchema7 | undefined) : undefined;
+function actionToTool(action: ListedNangoActionFunction): Tool | null {
+    let inputSchema = action.input ? (action.json_schema?.definitions?.[action.input] as JSONSchema7 | undefined) : undefined;
 
     if (inputSchema && inputSchema.type === 'null') {
         inputSchema = undefined;
@@ -75,13 +79,13 @@ function actionToTool(action: DBSyncConfig): Tool | null {
         return null;
     }
 
-    const description = action.metadata.description || action.sync_name;
+    const description = action.description || action.name;
 
     return {
-        name: action.sync_name,
+        name: action.name,
         inputSchema: {
             type: 'object',
-            properties: inputSchema?.properties as Record<string, object>,
+            properties: inputSchema?.properties as Tool['inputSchema']['properties'],
             required: inputSchema?.required,
             description: inputSchema?.description
         },
@@ -90,7 +94,7 @@ function actionToTool(action: DBSyncConfig): Tool | null {
 }
 
 function callToolRequestHandler(
-    actions: DBSyncConfig[],
+    actions: ListedNangoActionFunction[],
     account: DBTeam,
     environment: DBEnvironment,
     connection: DBConnectionDecrypted,
@@ -106,45 +110,43 @@ function callToolRequestHandler(
 
         const { name, arguments: toolArguments } = request.params;
 
-        const action = actions.find((action) => action.sync_name === name);
+        const action = actions.find((action) => action.name === name);
 
         if (!action) {
             span.finish();
-            throw new Error(`Action ${name} not found`);
+            return connectionToolError(
+                `Tool '${name}' is not one of this connection's tools. Call one of the tools listed for this connection.`,
+                'tool_not_available',
+                providerConfig.unique_key
+            );
         }
 
-        const input = toolArguments ?? {};
-
-        span.setTag('nango.actionName', action.sync_name)
+        span.setTag('nango.actionName', name)
             .setTag('nango.connectionId', connection.id)
             .setTag('nango.environmentId', environment.id)
             .setTag('nango.providerConfigKey', providerConfig.unique_key);
 
-        const logCtx = await logContextGetter.create(
-            { operation: { type: 'action', action: 'run' }, expiresAt: defaultOperationExpiration.action() },
-            {
-                account,
-                environment,
-                integration: { id: providerConfig.id!, name: providerConfig.unique_key, provider: providerConfig.provider },
-                connection: { id: connection.id, name: connection.connection_id },
-                syncConfig: { id: action.id, name: action.sync_name },
-                meta: truncateJson({ input })
-            }
-        );
-        logCtx.attachSpan(new OtlpSpan(logCtx.operation));
-
-        const actionResponse = await getOrchestrator().triggerAction({
-            accountId: account.id,
-            connection,
-            actionName: action.sync_name,
+        const input = toolArguments ?? {};
+        const execution = await executeAction({
+            account,
+            environment,
+            connectionId: connection.connection_id,
+            providerConfigKey: providerConfig.unique_key,
+            actionName: name,
             input,
-            async: false,
+            isAsync: false,
             retryMax: 3,
-            maxConcurrency: envs.ACTION_ENVIRONMENT_MAX_CONCURRENCY,
-            logCtx
+            span
+        });
+        const actionResponse = execution.result;
+        metrics.increment(metrics.Types.MCP_TOOL_CALLS, 1, {
+            mcp_type: 'legacy_connection_tools',
+            outcome: actionResponse.isOk() ? 'success' : 'error'
         });
 
         if (actionResponse.isOk()) {
+            span.finish();
+
             if (!('data' in actionResponse.value)) {
                 // Shouldn't happen with sync actions.
                 return {
@@ -156,15 +158,38 @@ function callToolRequestHandler(
                 content: [
                     {
                         type: 'text',
-                        text: JSON.stringify(actionResponse.value.data, null, 2)
+                        text: JSON.stringify(actionResponse.value.data)
                     }
                 ]
             };
         } else {
             span.setTag('nango.error', actionResponse.error);
-            await logCtx.failed();
-
-            throw new Error(JSON.stringify(actionResponse.error));
+            span.finish();
+            switch (actionResponse.error.code) {
+                case 'unknown_action':
+                case 'disabled_action':
+                case 'unknown_connection':
+                case 'unknown_provider':
+                    return connectionToolError(
+                        `Tool '${name}' is not available on integration '${providerConfig.unique_key}'. Use another tool for the task, or tell the user it cannot be done.`,
+                        'tool_not_available',
+                        providerConfig.unique_key
+                    );
+                case 'action_failed': {
+                    const detail = actionResponse.error.nangoError ? safeFailureDetail(actionResponse.error.nangoError) : actionResponse.error.message;
+                    return connectionToolError(
+                        `Tool '${name}' ran on integration '${providerConfig.unique_key}' and failed: ${detail}. Read the failure before deciding whether to call it again with different input or to tell the user.`,
+                        'tool_failed',
+                        providerConfig.unique_key
+                    );
+                }
+                case 'internal_error':
+                    return connectionToolError(
+                        `Tool '${name}' could not be run. Trying once more is reasonable, and tell the user if it keeps failing.`,
+                        'internal_error',
+                        providerConfig.unique_key
+                    );
+            }
         }
     };
 }

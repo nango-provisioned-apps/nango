@@ -44,7 +44,7 @@ const providersPath = 'packages/providers/providers.yaml';
 
 const providers = yaml.load(await fs.readFile(providersPath, 'utf8')) as Record<string, Provider>;
 
-const docsPaths = ['docs/integrations/all', 'docs/api-integrations'];
+const docsPaths = ['docs/api-integrations'];
 
 const neededProviders: Record<string, Provider> = {};
 let hasWarnings = false;
@@ -181,7 +181,7 @@ if (forceUpdate) {
             tx.delete(api._id);
         }
         await tx.commit();
-        console.log(`Batch committed ${documents.length} upsert(s), ${toDelete.length} delete(s)`);
+        console.log(`Batch committed ${documents.length} upsert(s), ${toDelete.length} api delete(s)`);
     } else {
         for (const doc of documents) {
             console.log(`${existingBySlug[doc.slug] ? 'Updated' : 'Created'} ${doc.slug} (dry run)`);
@@ -225,11 +225,9 @@ if (forceUpdate) {
     }
 
     const seenSlugs = new Set(Object.keys(neededProviders));
-    for (const api of existingApis) {
-        if (seenSlugs.has(api.slug)) {
-            continue;
-        }
+    const apisToDelete = existingApis.filter((api) => !seenSlugs.has(api.slug));
 
+    for (const api of apisToDelete) {
         if (!dryRun) {
             await sanity.delete(api._id);
             await setTimeout(rateLimitSleep);

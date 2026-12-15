@@ -1,8 +1,11 @@
+import { licensePublicKey } from '@nangohq/license';
 import { envs } from '@nangohq/logs';
 import {
     basePublicUrl,
     baseUrl,
     connectUrl,
+    dashboardApiUrl,
+    env,
     flagHasAuth,
     flagHasManagedAuth,
     flagHasPlan,
@@ -20,9 +23,12 @@ import type { RequestHandler } from 'express';
 export const getEnvJs: RequestHandler = (_, res) => {
     const configObject: WindowEnv = {
         apiUrl: baseUrl,
+        dashboardApiUrl,
+        oauthServerUrl: envs.NANGO_OAUTH_SERVER_BASE_URL,
         publicUrl: basePublicUrl,
         connectUrl: connectUrl,
         gitHash: envs.GIT_HASH,
+        environment: env,
         publicSentryKey: envs.PUBLIC_SENTRY_KEY || '',
         publicPosthogKey: envs.PUBLIC_POSTHOG_KEY || '',
         publicPosthogHost: envs.PUBLIC_POSTHOG_HOST || '',
@@ -32,6 +38,9 @@ export const getEnvJs: RequestHandler = (_, res) => {
         isCloud,
         isHosted,
         isEnterprise,
+        isManaged: Boolean(licensePublicKey),
+        logsRetentionDays: envs.NANGO_LOGS_ES_RETENTION_DAYS,
+        auditRetentionDays: envs.NANGO_AUDIT_POSTGRES_RETENTION_DAYS,
         features: {
             logs: envs.NANGO_LOGS_ENABLED,
             scripts: flagHasScripts,
@@ -41,7 +50,8 @@ export const getEnvJs: RequestHandler = (_, res) => {
             gettingStarted: true,
             slack: flagHasSlack,
             plan: flagHasPlan,
-            authRoles: flags.hasAuthRoles
+            authRoles: flags.hasAuthRoles,
+            mfa: flags.hasMFA
         }
     };
     res.setHeader('content-type', 'text/javascript');

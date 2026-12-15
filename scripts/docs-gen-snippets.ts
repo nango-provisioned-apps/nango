@@ -3,6 +3,8 @@ import path from 'node:path';
 
 import yaml from 'js-yaml';
 
+import { readTemplateCatalog } from './template-catalog.js';
+
 import type { Provider } from '@nangohq/types';
 
 const prettyAuthModes: Record<string, string> = {
@@ -21,16 +23,15 @@ const prettyAuthModes: Record<string, string> = {
     MCP_OAUTH2: 'MCP OAuth2'
 };
 
-const flowsPath = 'packages/shared/flows.zero.json';
+const catalogPath = 'packages/shared';
 const providersPath = 'packages/providers/providers.yaml';
-const docsPaths = ['docs/integrations/all', 'docs/api-integrations'];
+const docsPaths = ['docs/api-integrations'];
 const snippetsPath = 'docs/snippets/generated';
 
 // TODO: remove once alias providers declare webhook support in providers.yaml explicitly.
 const snippetSkipList = new Set(['confluence']);
 
-const flowsString = await fs.readFile(flowsPath, 'utf-8');
-const flows = JSON.parse(flowsString);
+const flows = await readTemplateCatalog((file) => fs.readFile(path.join(catalogPath, file), 'utf-8'));
 const providers = yaml.load(await fs.readFile(providersPath, 'utf-8')) as Record<string, Provider>;
 
 const useCases: Record<string, any> = {};
@@ -38,10 +39,8 @@ for (const flow of flows) {
     const integration = flow.providerConfigKey;
     const actions = flow.actions;
     const syncs = flow.syncs;
-    const symLinkTargetName = flow.symLinkTargetName;
-    useCases[integration] = buildEndpoints('action', actions, integration, symLinkTargetName).concat(
-        buildEndpoints('sync', syncs, integration, symLinkTargetName)
-    );
+    const tools = flow.functions?.filter((fn) => fn.type === 'tool');
+    useCases[integration] = buildEndpoints('action', actions).concat(buildEndpoints('sync', syncs), buildEndpoints('tool', tools));
 }
 
 const providersHandled: string[] = [];
@@ -199,12 +198,12 @@ function useCasesSnippet(useCases: any) {
             return `
 ### ${groupName}
 
-| Function name | Description | Type | Source code |
-| - | - | - | - |
+| Function name | Description | Type |
+| - | - | - |
 ${endpoints
     .map(
         (endpoint) =>
-            `| \`${endpoint.functionName}\` | ${endpoint.description?.replaceAll('\n', ' ') ?? ''} | [${endpoint.type === 'sync' ? 'Sync' : 'Action'}](${endpoint.type === 'sync' ? '/guides/functions/syncs/sync-functions' : '/guides/functions/action-functions'}) | [🔗 Github](https://github.com/NangoHQ/integration-templates/blob/main/integrations/${endpoint.script}.ts) |`
+            `| \`${endpoint.functionName}\` | ${endpoint.description?.replaceAll('\n', ' ') ?? ''} | [${endpoint.type === 'sync' ? 'Sync' : 'Tool'}](${endpoint.type === 'sync' ? '/guides/syncs/sync-functions' : '/guides/tools/customize-tools'}) |`
     )
     .join('\n')}
             `.trim();
@@ -215,9 +214,9 @@ ${endpoints
 }
 
 function emptyUseCases() {
-    return `_No pre-built syncs or actions available yet._
+    return `_No pre-built syncs or tools available yet._
 
-<Tip>Not seeing the integration you need? [Build your own](/guides/functions/functions-guide) independently.</Tip>`;
+<Tip>Not seeing the integration you need? [Build your own](/guides/platform/functions/functions-guide) independently.</Tip>`;
 }
 
 interface Endpoint {
@@ -226,11 +225,10 @@ interface Endpoint {
     path: string;
     description: string;
     group: string;
-    script: string;
     type: string;
 }
 
-function buildEndpoints(type: string, syncOrAction: any, integration: string, symLinkTargetName: string | null) {
+function buildEndpoints(type: string, syncOrAction: any) {
     const endpoints: Endpoint[] = [];
     if (syncOrAction) {
         for (const item of syncOrAction) {
@@ -244,7 +242,6 @@ function buildEndpoints(type: string, syncOrAction: any, integration: string, sy
                     path: endpoint?.path,
                     description: item?.description?.trim(),
                     group: endpoint?.group,
-                    script: `${symLinkTargetName || integration}/${type}s/${item.name}`,
                     type: type
                 });
             }

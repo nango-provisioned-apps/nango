@@ -1,14 +1,13 @@
-import { FieldLabel, InputGroup, InputGroupAddon, InputGroupInput } from '@nangohq/design-system';
-
+import { CopyInput } from '@/components/patterns/CopyInput';
 import { EditableInput } from '@/components/patterns/EditableInput';
-import { CopyButton } from '@/components/ui/CopyButton';
 import { InfoTooltip } from '@/components/ui/InfoTooltip';
 import { usePatchIntegration } from '@/hooks/useIntegration';
 import { useToast } from '@/hooks/useToast';
+import { NangoProvidedInput } from '@/pages/Integrations/components/NangoProvidedInput';
 import { validateNotEmpty, validateUrl } from '@/pages/Integrations/utils';
 import { useStore } from '@/store';
-import { defaultCallback } from '@/utils/cloud';
 import { AppPrivateKeyInput } from './AppPrivateKeyInput';
+import { SettingsField } from './SettingsLayout';
 
 import type { ApiEnvironment, GetIntegration, PatchIntegration } from '@nangohq/types';
 
@@ -20,7 +19,8 @@ export const AppAuthSettings: React.FC<{ data: GetIntegration['Success']['data']
     const { toast } = useToast();
     const { mutateAsync: patchIntegration } = usePatchIntegration(env, integration.unique_key);
 
-    const setupUrl = (environment.callback_url || defaultCallback()).replace('oauth/callback', 'app-auth/connect');
+    const isSharedCredentials = Boolean(integration.shared_credentials_id);
+    const setupUrl = environment.callback_url.replace('oauth/callback', 'app-auth/connect');
 
     const onSave = async (field: Partial<PatchIntegration['Body']>) => {
         try {
@@ -37,44 +37,43 @@ export const AppAuthSettings: React.FC<{ data: GetIntegration['Success']['data']
     };
 
     return (
-        <div className="flex flex-col gap-10">
-            {/* Setup URL */}
-            <div className="flex flex-col gap-2">
-                <div className="flex gap-2 items-center">
-                    <FieldLabel htmlFor="setup_url">Setup URL</FieldLabel>
-                    <InfoTooltip>
+        <div className="flex flex-col gap-6">
+            <SettingsField
+                label="Setup URL"
+                htmlFor="setup_url"
+                info={
+                    <InfoTooltip size="sm">
                         Register this setup URL on the app settings page in the &quot;Post Installation section&quot;. Check &quot;Redirect on update&quot; as
                         well.
                     </InfoTooltip>
-                </div>
-                <InputGroup>
-                    <InputGroupInput disabled value={setupUrl} />
-                    <InputGroupAddon align="inline-end">
-                        <CopyButton text={setupUrl} />
-                    </InputGroupAddon>
-                </InputGroup>
-            </div>
+                }
+            >
+                <CopyInput id="setup_url" value={setupUrl} copyLabel="Copy setup URL" />
+            </SettingsField>
 
-            {/* App ID */}
-            <div className="flex flex-col gap-2">
-                <div className="flex gap-2 items-center">
-                    <FieldLabel htmlFor="app_id">App ID</FieldLabel>
-                    <InfoTooltip>Obtain the app id from the app page.</InfoTooltip>
-                </div>
-                <EditableInput initialValue={integration.oauth_client_id || ''} onSave={(value) => onSave({ appId: value })} validate={validateNotEmpty} />
-            </div>
+            <SettingsField label="App ID" htmlFor="app_id" info={<InfoTooltip size="sm">Obtain the app id from the app page.</InfoTooltip>}>
+                {isSharedCredentials ? (
+                    <NangoProvidedInput fakeValueSize={12} />
+                ) : (
+                    <EditableInput initialValue={integration.oauth_client_id || ''} onSave={(value) => onSave({ appId: value })} validate={validateNotEmpty} />
+                )}
+            </SettingsField>
 
-            {/* App Public Link */}
-            <div className="flex flex-col gap-2">
-                <div className="flex gap-2 items-center">
-                    <FieldLabel htmlFor="app_link">App Public Link</FieldLabel>
-                    <InfoTooltip>Obtain the app public link from the app page.</InfoTooltip>
-                </div>
-                <EditableInput initialValue={integration.app_link || ''} onSave={(value) => onSave({ appLink: value })} validate={validateUrl} />
-            </div>
+            <SettingsField label="App public link" htmlFor="app_link" info={<InfoTooltip size="sm">Obtain the app public link from the app page.</InfoTooltip>}>
+                {isSharedCredentials ? (
+                    <NangoProvidedInput fakeValueSize={24} />
+                ) : (
+                    <EditableInput initialValue={integration.app_link || ''} onSave={(value) => onSave({ appLink: value })} validate={validateUrl} />
+                )}
+            </SettingsField>
 
-            {/* App Private Key */}
-            <AppPrivateKeyInput initialValue={integration.oauth_client_secret || ''} onSave={(value) => onSave({ privateKey: value })} />
+            {isSharedCredentials ? (
+                <SettingsField label="App private key" htmlFor="private_key">
+                    <NangoProvidedInput fakeValueSize={48} />
+                </SettingsField>
+            ) : (
+                <AppPrivateKeyInput initialValue={integration.oauth_client_secret || ''} onSave={(value) => onSave({ privateKey: value })} />
+            )}
         </div>
     );
 };

@@ -1,5 +1,7 @@
-import { Err, getLogger, Ok, retry, routeFetch } from '@nangohq/utils';
+import { INTERNAL_SERVICE_AUDIENCE_ORCHESTRATOR, INTERNAL_SERVICE_TOKEN_TTL_SECS, internalRouteFetch, mint, signerForService } from '@nangohq/internal-auth';
+import { Err, getLogger, Ok, retry } from '@nangohq/utils';
 
+import { envs } from '../env.js';
 import { route as postDequeueRoute } from '../routes/v1/postDequeue.js';
 import { route as postImmediateRoute } from '../routes/v1/postImmediate.js';
 import { route as postImmediateBatchRoute } from '../routes/v1/postImmediateBatch.js';
@@ -18,30 +20,79 @@ import { validateSchedule, validateTask } from './validate.js';
 import type { PostImmediate } from '../routes/v1/postImmediate.js';
 import type {
     ClientError,
+    ExecuteActionAsyncProps,
     ExecuteActionProps,
+    ExecuteActionReturn,
+    ExecuteAndWaitReturn,
     ExecuteAsyncReturn,
+    ExecuteFunctionBatchProps,
+    ExecuteFunctionProps,
+    ExecuteFunctionReturn,
     ExecuteOnEventProps,
     ExecuteProps,
     ExecuteReturn,
     ExecuteSyncProps,
     ExecuteWebhookProps,
+    GetOutputReturn,
     ImmediateProps,
     OrchestratorTask,
     RecurringProps,
     SchedulesReturn,
     VoidReturn
 } from './types.js';
+import type { MintSigner } from '@nangohq/internal-auth';
+import type { TaskDebounceOptions } from '@nangohq/scheduler';
 import type { Endpoint } from '@nangohq/types';
 import type { Result, RetryConfig, Route } from '@nangohq/utils';
 import type { JsonValue } from 'type-fest';
 
 const logger = getLogger('orchestrator.client');
 
+/** Re-mint this long before `exp` so an in-flight request does not present a token that expires mid-flight. */
+const SERVICE_TOKEN_REFRESH_SKEW_SECS = 60;
+
+export type OrchestratorCaller = 'server' | 'jobs';
+
+interface CachedServiceToken {
+    token: string;
+    refreshAtMs: number;
+}
+
+/** Shared across client instances. The server constructs a new client for many calls. */
+const serviceTokenCache = new Map<string, CachedServiceToken>();
+
+function serviceTokenCacheKey(signer: MintSigner): string {
+    return `${signer.iss}\0${signer.kid}\0${signer.privateKey}`;
+}
+
 export class OrchestratorClient {
     private baseUrl: string;
+    private service: OrchestratorCaller | undefined;
 
-    constructor({ baseUrl }: { baseUrl: string }) {
+    constructor({ baseUrl, service }: { baseUrl: string; service?: OrchestratorCaller }) {
         this.baseUrl = baseUrl;
+        this.service = service;
+    }
+
+    private async authorizationToken(): Promise<string | null | undefined> {
+        const signer = this.service ? signerForService(this.service, envs) : null;
+        return signer ? this.serviceToken(signer) : envs.NANGO_INTERNAL_AUTH_TOKEN;
+    }
+
+    private async serviceToken(signer: MintSigner): Promise<string> {
+        const now = Date.now();
+        const cacheKey = serviceTokenCacheKey(signer);
+        const cached = serviceTokenCache.get(cacheKey);
+        if (cached && now < cached.refreshAtMs) {
+            return cached.token;
+        }
+        const token = await mint(signer, {
+            sub: signer.iss,
+            aud: INTERNAL_SERVICE_AUDIENCE_ORCHESTRATOR,
+            ttlSecs: INTERNAL_SERVICE_TOKEN_TTL_SECS
+        });
+        serviceTokenCache.set(cacheKey, { token, refreshAtMs: now + (INTERNAL_SERVICE_TOKEN_TTL_SECS - SERVICE_TOKEN_REFRESH_SKEW_SECS) * 1000 });
+        return token;
     }
 
     private routeFetch<E extends Endpoint<any>>(
@@ -53,10 +104,11 @@ export class OrchestratorClient {
     ): (props: { query?: E['Querystring']; body?: E['Body']; params?: E['Params'] }) => Promise<E['Reply']> {
         return (props) => {
             const fetch = async () => {
-                return await routeFetch(this.baseUrl, route, { timeoutMs: config?.timeoutMs })(props);
+                return await internalRouteFetch(this.baseUrl, route, { timeoutMs: config?.timeoutMs, token: await this.authorizationToken() })(props);
             };
             const retryConfig: RetryConfig<E['Reply']> = config?.retryConfig || {
                 maxAttempts: 3,
+                maxWaitMs: Infinity,
                 delayMs: 50,
                 retryIf: (res) => 'error' in res
             };
@@ -65,8 +117,24 @@ export class OrchestratorClient {
     }
 
     public async immediate(props: ImmediateProps): Promise<Result<PostImmediate['Success'], ClientError>> {
-        const res = await this.routeFetch(postImmediateRoute)({ body: props });
+        const res = await this.routeFetch(
+            postImmediateRoute,
+            props.rateLimitKey
+                ? { retryConfig: { maxAttempts: 1, maxWaitMs: Infinity, delayMs: 0, retryIf: () => false } }
+                : {
+                      retryConfig: {
+                          maxAttempts: 3,
+                          maxWaitMs: Infinity,
+                          delayMs: 50,
+                          retryIf: (res) => 'error' in res && getErrorMessageForCode(res.error.payload, 'task_cap_exceeded') === null
+                      }
+                  }
+        )({ body: props });
         if ('error' in res) {
+            const rateLimit = getErrorForCode(res.error.payload, 'rate_limit_exceeded');
+            if (rateLimit) {
+                return Err({ name: 'rate_limit_exceeded', message: rateLimit.message, payload: rateLimit.payload });
+            }
             const duplicateMessage = getErrorMessageForCode(res.error.payload, 'duplicate_task_name');
             if (duplicateMessage !== null) {
                 return Err({
@@ -75,48 +143,61 @@ export class OrchestratorClient {
                     payload: {}
                 });
             }
+            const taskCapMessage = getErrorMessageForCode(res.error.payload, 'task_cap_exceeded');
+            if (taskCapMessage !== null) {
+                return Err({
+                    name: 'task_cap_exceeded',
+                    message: taskCapMessage || 'Task cap exceeded',
+                    payload: {}
+                });
+            }
 
+            const { rateLimitKey, debounce, ...errorProps } = props;
             return Err({
                 name: res.error.code,
                 message: res.error.message || `Error scheduling immediate task`,
-                payload: { ...props, response: res.error.payload as any }
+                payload: {
+                    ...errorProps,
+                    ...(rateLimitKey ? { rateLimitKey } : {}),
+                    ...(debounce ? { debounce: { ...debounce } } : {}),
+                    response: res.error.payload as any
+                }
             });
         } else {
             return Ok(res);
         }
     }
 
-    public async recurring(props: RecurringProps): Promise<Result<{ scheduleId: string }, ClientError>> {
-        const res = await this.routeFetch(postRecurringRoute)({
-            body: {
-                name: props.name,
-                state: props.state,
-                startsAt: props.startsAt,
-                frequencyMs: props.frequencyMs,
-                group: props.group,
-                retry: props.retry,
-                timeoutSettingsInSecs: props.timeoutSettingsInSecs,
-                args: props.args
-            }
-        });
+    public async recurring(props: RecurringProps): Promise<Result<{ scheduleId: string }, ClientError>>;
+    public async recurring(props: RecurringProps[]): Promise<Result<{ scheduleIds: string[] }, ClientError>>;
+    public async recurring(props: RecurringProps | RecurringProps[]): Promise<Result<{ scheduleId: string } | { scheduleIds: string[] }, ClientError>> {
+        const res = await this.routeFetch(postRecurringRoute)({ body: props });
         if ('error' in res) {
-            const startsAt = props.startsAt.toISOString();
             return Err({
                 name: res.error.code,
-                message: res.error.message || `Error creating recurring schedule`,
-                payload: { ...props, startsAt, response: res.error.payload as any }
+                message: res.error.message || 'Error creating recurring schedules',
+                payload: { response: res.error.payload as any }
             });
-        } else {
-            return Ok(res);
         }
+        return Ok(res);
     }
 
     public async pauseSync({ scheduleName }: { scheduleName: string }): Promise<VoidReturn> {
         return this.setSyncState({ scheduleName, state: 'PAUSED' });
     }
 
-    public async unpauseSync({ scheduleName }: { scheduleName: string }): Promise<VoidReturn> {
-        return this.setSyncState({ scheduleName, state: 'STARTED' });
+    public async deleteSchedules({ scheduleNames }: { scheduleNames: string[] }): Promise<VoidReturn> {
+        for (let offset = 0; offset < scheduleNames.length; offset += 1000) {
+            const result = await this.setSyncStates({ scheduleNames: scheduleNames.slice(offset, offset + 1000), state: 'DELETED' });
+            if (result.isErr()) {
+                return result;
+            }
+        }
+        return Ok(undefined);
+    }
+
+    public async unpauseSync({ scheduleName, preserveIfPaused }: { scheduleName: string; preserveIfPaused?: boolean | undefined }): Promise<VoidReturn> {
+        return this.setSyncState({ scheduleName, state: 'STARTED', preserveIfPaused });
     }
 
     public async deleteSync({ scheduleName }: { scheduleName: string }): Promise<VoidReturn> {
@@ -124,7 +205,7 @@ export class OrchestratorClient {
     }
 
     public async deleteSyncs({ scheduleNames }: { scheduleNames: string[] }): Promise<VoidReturn> {
-        return this.setSyncStates({ scheduleNames, state: 'DELETED' });
+        return this.deleteSchedules({ scheduleNames });
     }
 
     private async setSyncStates({ scheduleNames, state }: { scheduleNames: string[]; state: 'STARTED' | 'PAUSED' | 'DELETED' }): Promise<VoidReturn> {
@@ -142,9 +223,17 @@ export class OrchestratorClient {
         }
     }
 
-    private async setSyncState({ scheduleName, state }: { scheduleName: string; state: 'STARTED' | 'PAUSED' | 'DELETED' }): Promise<VoidReturn> {
+    private async setSyncState({
+        scheduleName,
+        state,
+        preserveIfPaused
+    }: {
+        scheduleName: string;
+        state: 'STARTED' | 'PAUSED' | 'DELETED';
+        preserveIfPaused?: boolean | undefined;
+    }): Promise<VoidReturn> {
         const res = await this.routeFetch(putRecurringRoute)({
-            body: { schedule: { name: scheduleName, state } }
+            body: { schedule: { name: scheduleName, state, ...(preserveIfPaused && { preserveIfPaused }) } }
         });
         if ('error' in res) {
             return Err({
@@ -177,6 +266,7 @@ export class OrchestratorClient {
             // A schedule that already has an active task or is being mutated is a terminal answer, not a transient failure
             retryConfig: {
                 maxAttempts: 3,
+                maxWaitMs: Infinity,
                 delayMs: 50,
                 retryIf: (res) =>
                     'error' in res &&
@@ -218,7 +308,7 @@ export class OrchestratorClient {
         }
     }
 
-    private async immediateAndWait(props: ExecuteProps): Promise<ExecuteReturn> {
+    private async immediateAndWait(props: ExecuteProps & { debounce?: TaskDebounceOptions | undefined }): Promise<ExecuteAndWaitReturn> {
         const scheduleProps = {
             retry: { count: 0, max: 0 },
             timeoutSettingsInSecs: { createdToStarted: 30, startedToCompleted: 30, heartbeat: 60 },
@@ -228,11 +318,12 @@ export class OrchestratorClient {
         if (res.isErr()) {
             return Err(res.error);
         }
-        const taskId = res.value.taskId;
+        const { taskId, debounced } = res.value;
         const retryUntil = Date.now() + (scheduleProps.timeoutSettingsInSecs.createdToStarted + scheduleProps.timeoutSettingsInSecs.startedToCompleted) * 1000;
         const getOutput = await this.routeFetch(getOutputRoute, {
             retryConfig: {
                 maxAttempts: 1000,
+                maxWaitMs: Infinity,
                 delayMs: 100,
                 retryIf: (res) => 'error' in res && Date.now() < retryUntil
             }
@@ -242,7 +333,8 @@ export class OrchestratorClient {
             return Err({
                 name: getOutput.error.code,
                 message: getOutput.error.message || `Error fetching task '${taskId}' output`,
-                payload: { response: getOutput.error.payload as any }
+                payload: { response: getOutput.error.payload as any },
+                debounced
             });
         } else {
             switch (getOutput.state) {
@@ -251,33 +343,40 @@ export class OrchestratorClient {
                     return Err({
                         name: 'task_in_progress_error',
                         message: `Task ${taskId} is in progress`,
-                        payload: getOutput.output
+                        payload: getOutput.output,
+                        debounced
                     });
                 case 'SUCCEEDED':
-                    return Ok(getOutput.output);
+                    return Ok({ output: getOutput.output, debounced, completedAt: getOutput.lastStateTransitionAt });
                 case 'FAILED':
                     return Err({
                         name: 'task_failed_error',
                         message: `Task ${taskId} failed`,
-                        payload: getOutput.output
+                        payload: getOutput.output,
+                        debounced,
+                        completedAt: getOutput.lastStateTransitionAt
                     });
                 case 'EXPIRED':
                     return Err({
                         name: 'task_expired_error',
                         message: `Task ${taskId} expired`,
-                        payload: getOutput.output
+                        payload: getOutput.output,
+                        debounced,
+                        completedAt: getOutput.lastStateTransitionAt
                     });
                 case 'CANCELLED':
                     return Err({
                         name: 'task_cancelled_error',
                         message: `Task ${taskId} cancelled`,
-                        payload: getOutput.output
+                        payload: getOutput.output,
+                        debounced,
+                        completedAt: getOutput.lastStateTransitionAt
                     });
             }
         }
     }
 
-    public async executeAction(props: ExecuteActionProps): Promise<ExecuteReturn> {
+    public async executeAction(props: ExecuteActionProps): Promise<ExecuteActionReturn> {
         const { args, ...rest } = props;
         const schedulingProps = {
             ...rest,
@@ -294,7 +393,7 @@ export class OrchestratorClient {
         return this.immediateAndWait(schedulingProps);
     }
 
-    public async executeActionAsync(props: ExecuteActionProps): Promise<ExecuteAsyncReturn> {
+    public async executeActionAsync(props: ExecuteActionAsyncProps): Promise<ExecuteAsyncReturn> {
         const { args, ...rest } = props;
         const schedulingProps: ImmediateProps = {
             ...rest,
@@ -310,6 +409,56 @@ export class OrchestratorClient {
             }
         };
         return this.immediate(schedulingProps);
+    }
+
+    public async executeFunction(props: ExecuteFunctionProps): Promise<ExecuteFunctionReturn> {
+        const schedulingProps = this.buildFunctionSchedulingProps(props);
+
+        if (props.args.async) {
+            const res = await this.immediate(schedulingProps);
+            if (res.isErr()) {
+                return Err(res.error);
+            }
+            return Ok({ kind: 'scheduled', taskId: res.value.taskId, retryKey: res.value.retryKey });
+        }
+
+        const res = await this.immediateAndWait(schedulingProps);
+        if (res.isErr()) {
+            return Err(res.error);
+        }
+        return Ok({ kind: 'completed', ...res.value });
+    }
+
+    private buildFunctionSchedulingProps(props: ExecuteFunctionProps | ExecuteFunctionBatchProps): ImmediateProps {
+        const { args, ...rest } = props;
+        return {
+            ...rest,
+            retry: { count: props.retry?.count || 0, max: props.retry?.max || 0 },
+            timeoutSettingsInSecs: args.async
+                ? {
+                      createdToStarted: 24 * 60 * 60, // async function invocations must start within 24h after being created
+                      startedToCompleted: 15 * 60, // async function invocations have 15 minutes to complete
+                      heartbeat: 2 * 60
+                  }
+                : {
+                      createdToStarted: 30,
+                      startedToCompleted: 2 * 60, // synchronous invocations have 2 minutes to complete
+                      heartbeat: 60
+                  },
+            args: {
+                ...args,
+                type: 'function' as const
+            }
+        };
+    }
+
+    public async executeFunctionBatch(propsList: ExecuteFunctionBatchProps[]): Promise<Result<ExecuteBatchEntryResult[], ClientError>> {
+        return this.executeImmediateBatch(
+            propsList.map((props) => ({
+                ...this.buildFunctionSchedulingProps(props),
+                rateLimitKey: String(props.args.connection.environment_id)
+            }))
+        );
     }
 
     private buildWebhookSchedulingProps(props: ExecuteWebhookProps) {
@@ -330,7 +479,10 @@ export class OrchestratorClient {
     }
 
     public async executeWebhook(props: ExecuteWebhookProps): Promise<ExecuteReturn> {
-        const res = await this.immediate(this.buildWebhookSchedulingProps(props));
+        const res = await this.immediate({
+            ...this.buildWebhookSchedulingProps(props),
+            rateLimitKey: String(props.args.connection.environment_id)
+        });
         if (res.isErr()) {
             return Err(res.error);
         }
@@ -342,19 +494,26 @@ export class OrchestratorClient {
      *
      * Returns per-entry results in input order.
      */
-    public async executeWebhookBatch(propsList: ExecuteWebhookProps[]): Promise<Result<ExecuteWebhookBatchEntryResult[], ClientError>> {
-        if (propsList.length === 0) {
-            return Ok([]);
-        }
+    public async executeWebhookBatch(propsList: ExecuteWebhookProps[]): Promise<Result<ExecuteBatchEntryResult[], ClientError>> {
         const entries = propsList.map((props) => {
             const schedulingProps = this.buildWebhookSchedulingProps(props);
             return {
                 ...schedulingProps,
-                ownerKey: schedulingProps.ownerKey ?? ''
+                rateLimitKey: String(props.args.connection.environment_id)
             };
         });
 
-        const res = await this.routeFetch(postImmediateBatchRoute)({ body: { tasks: entries } });
+        return this.executeImmediateBatch(entries);
+    }
+
+    private async executeImmediateBatch(propsList: ImmediateProps[]): Promise<Result<ExecuteBatchEntryResult[], ClientError>> {
+        if (propsList.length === 0) {
+            return Ok([]);
+        }
+
+        const res = await this.routeFetch(postImmediateBatchRoute, {
+            retryConfig: { maxAttempts: 1, maxWaitMs: Infinity, delayMs: 0, retryIf: () => false }
+        })({ body: { tasks: propsList } });
 
         if ('error' in res) {
             return Err({
@@ -365,12 +524,12 @@ export class OrchestratorClient {
         }
 
         return Ok(
-            res.results.map<ExecuteWebhookBatchEntryResult>((entry) => {
+            res.results.map<ExecuteBatchEntryResult>((entry) => {
                 if ('error' in entry) {
                     return Err({
                         name: entry.error.code,
                         message: entry.error.message,
-                        payload: {}
+                        payload: 'payload' in entry.error ? entry.error.payload : {}
                     });
                 }
                 return Ok({ taskId: entry.taskId, retryKey: entry.retryKey });
@@ -401,7 +560,7 @@ export class OrchestratorClient {
         return Ok(undefined);
     }
 
-    public async getOutput({ retryKey, ownerKey }: { retryKey: string; ownerKey: string }): Promise<ExecuteReturn> {
+    public async getOutput({ retryKey, ownerKey }: { retryKey: string; ownerKey: string }): Promise<GetOutputReturn> {
         const res = await this.routeFetch(getRetryOutputRoute)({
             query: { ownerKey },
             params: { retryKey }
@@ -413,8 +572,11 @@ export class OrchestratorClient {
                 payload: { retryKey, ownerKey, response: res.error.payload as any }
             });
         }
-        if (res.state === 'no_tasks' || res.state === 'in_progress') {
-            return Ok(null);
+        if (res.state === 'no_tasks') {
+            return Ok({ state: 'not_found' });
+        }
+        if (res.state === 'in_progress') {
+            return Ok({ state: 'in_progress' });
         }
         if (res.state !== 'SUCCEEDED') {
             return Err({
@@ -423,7 +585,7 @@ export class OrchestratorClient {
                 payload: res.output
             });
         }
-        return Ok(res.output);
+        return Ok({ state: 'done', output: res.output });
     }
 
     public async searchTasks({
@@ -626,6 +788,10 @@ export class OrchestratorClient {
 }
 
 function getErrorMessageForCode(payload: unknown, code: string): string | null {
+    return getErrorForCode(payload, code)?.message ?? null;
+}
+
+function getErrorForCode(payload: unknown, code: string): { message: string; payload: JsonValue } | null {
     if (!payload || typeof payload !== 'object' || !('error' in payload)) {
         return null;
     }
@@ -634,6 +800,7 @@ function getErrorMessageForCode(payload: unknown, code: string): string | null {
         error?: {
             code?: string;
             message?: string;
+            payload?: JsonValue;
         };
     };
 
@@ -641,7 +808,7 @@ function getErrorMessageForCode(payload: unknown, code: string): string | null {
         return null;
     }
 
-    return response.error.message || '';
+    return { message: response.error.message || '', payload: response.error.payload ?? {} };
 }
 
 export function isDuplicateTaskNameClientError(err: unknown): boolean {
@@ -653,4 +820,4 @@ export function isDuplicateTaskNameClientError(err: unknown): boolean {
     return error.name === 'duplicate_task_name';
 }
 
-export type ExecuteWebhookBatchEntryResult = Result<{ taskId: string; retryKey: string }, ClientError>;
+export type ExecuteBatchEntryResult = Result<{ taskId: string; retryKey: string }, ClientError>;

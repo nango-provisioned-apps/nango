@@ -18,7 +18,8 @@ export interface RecordsStore {
         cursor,
         externalIds,
         metadataOnly,
-        sort
+        sort,
+        readFromPrimary
     }: {
         connectionId: number;
         model: string;
@@ -29,6 +30,8 @@ export interface RecordsStore {
         externalIds?: string[] | undefined;
         metadataOnly?: boolean | undefined;
         sort?: 'asc' | 'desc' | undefined;
+        /** Skips the read replica. For a read that must see a write made moments before. */
+        readFromPrimary?: boolean | undefined;
     }) => Promise<Result<GetRecordsResponse>>;
 
     getCursor: ({ connectionId, model, offset }: { connectionId: number; model: string; offset: CursorOffset }) => Promise<Result<string | undefined>>;
@@ -71,7 +74,8 @@ export interface RecordsStore {
         limit,
         toCursorIncluded,
         batchSize,
-        dryRun
+        dryRun,
+        onProgress
     }: {
         connectionId: number;
         environmentId: number;
@@ -81,6 +85,7 @@ export interface RecordsStore {
         toCursorIncluded?: string;
         batchSize?: number;
         dryRun?: boolean;
+        onProgress?: (progress: { deleted: number; page: number }) => void | Promise<void>;
     }) => Promise<Result<{ count: number; lastCursor: string | null }>>;
 
     deleteOutdatedRecords: ({
@@ -88,17 +93,28 @@ export interface RecordsStore {
         connectionId,
         model,
         generation,
-        batchSize
+        batchSize,
+        onProgress
     }: {
         environmentId: number;
         connectionId: number;
         model: string;
         generation: number;
         batchSize?: number;
+        onProgress?: (progress: { deleted: number; page: number }) => void | Promise<void>;
     }) => Promise<Result<string[]>>;
 
     // Aggregation operations
-    getCountsByModel: ({ connectionId, environmentId }: { connectionId: number; environmentId: number }) => Promise<Result<Record<string, RecordCount>>>;
+    getCountsByModel: ({
+        connectionId,
+        environmentId,
+        models
+    }: {
+        connectionId: number;
+        environmentId: number;
+        /** Full model names: `Model::variant` for a non-base variant, not the bare model. */
+        models?: string[] | undefined;
+    }) => Promise<Result<Record<string, RecordCount>>>;
 
     paginateCounts: (params?: { connectionIds?: number[]; environmentIds?: number[]; batchSize?: number }) => AsyncGenerator<Result<RecordCount[]>>;
 

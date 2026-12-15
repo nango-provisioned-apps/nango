@@ -1,9 +1,12 @@
+import { z } from 'zod';
+
 import { getUserAgent } from '@nangohq/node';
 import { getPersistAPIUrl } from '@nangohq/shared';
 import { Err, Ok, stringifyError } from '@nangohq/utils';
 
 import { logger } from '../logger.js';
-import { httpFetch } from './http.js';
+import { runnerBearer } from '../runner-bearer.js';
+import { httpFetch, httpStreamNDJson } from './http.js';
 
 import type {
     Checkpoint,
@@ -11,12 +14,14 @@ import type {
     DeleteHardAllRecordsSuccess,
     DeleteOutdatedRecordsSuccess,
     DeleteRecordsSuccess,
+    GetAgentSessionResultSuccess,
     GetCheckpointSuccess,
     GetCursorSuccess,
     GetRecordsSuccess,
     GetTaskAbortSuccess,
     HasLockSuccess,
     MergingStrategy,
+    NangoProps,
     PostRecordsSuccess,
     PutCheckpointSuccess,
     PutRecordsSuccess,
@@ -26,13 +31,23 @@ import type {
 } from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
 
+const deleteOutdatedRecordsTerminalLineSchema = z.discriminatedUnion('status', [
+    z.object({ status: z.literal('done'), deletedKeys: z.array(z.string()) }),
+    z.object({ status: z.literal('error'), error: z.looseObject({ message: z.string() }) })
+]);
+
+const deleteHardAllRecordsTerminalLineSchema = z.discriminatedUnion('status', [
+    z.object({ status: z.literal('done'), deletedCount: z.number(), hasMore: z.boolean() }),
+    z.object({ status: z.literal('error'), error: z.looseObject({ message: z.string() }) })
+]);
+
 export class PersistClient {
     private baseUrl: string;
-    private secretKey: string;
+    private bearer: string;
     private userAgent: string;
 
-    constructor({ secretKey }: { secretKey: string }) {
-        this.secretKey = secretKey;
+    constructor(props: Pick<NangoProps, 'secretKey' | 'taskAuthToken'>) {
+        this.bearer = runnerBearer(props);
         this.baseUrl = getPersistAPIUrl();
         this.userAgent = getUserAgent('sdk');
     }
@@ -79,7 +94,7 @@ export class PersistClient {
         const response = await httpFetch(url, {
             method,
             headers: {
-                Authorization: `Bearer ${this.secretKey}`,
+                Authorization: `Bearer ${this.bearer}`,
                 'Content-Type': 'application/json'
             },
             body,
@@ -236,15 +251,58 @@ export class PersistClient {
         syncJobId: number;
         model: string;
     }): Promise<Result<DeleteHardAllRecordsSuccess>> {
-        const res = await this.fetch<DeleteHardAllRecordsSuccess>({
+        const path = `/environment/${environmentId}/connection/${nangoConnectionId}/sync/${syncId}/job/${syncJobId}/records/hard`;
+        const response = await httpFetch(`${this.baseUrl}${path}`, {
             method: 'DELETE',
-            path: `/environment/${environmentId}/connection/${nangoConnectionId}/sync/${syncId}/job/${syncJobId}/records/hard`,
-            data: { model }
+            headers: {
+                Authorization: `Bearer ${this.bearer}`,
+                'Content-Type': 'application/json',
+                // Tells persist it can stream an NDJSON response. Older runners/lambdas that
+                // don't send this get a single buffered JSON response instead. Remove this
+                // once we have a single code path, i.e. once runner/lambda are fully deployed
+                // with the streaming-aware client.
+                Accept: 'application/x-ndjson'
+            },
+            body: JSON.stringify({ model }),
+            userAgent: this.userAgent
         });
-        if (res.isErr()) {
-            return Err(new Error(`Failed to hard delete records: ${res.error.message}`));
+
+        if (!response.ok) {
+            const responseData = await response.text();
+            return Err(new Error(`Failed to hard delete records: ${responseData || 'Request failed with status ' + response.status}`));
         }
-        return res;
+
+        let terminalLine: string | undefined;
+        try {
+            for await (const line of httpStreamNDJson(response)) {
+                if (line.includes('"status":"done"') || line.includes('"status":"error"')) {
+                    terminalLine = line;
+                    break;
+                }
+            }
+        } catch (err) {
+            return Err(new Error(`Failed to hard delete records: failed to read response: ${stringifyError(err)}`));
+        }
+        if (!terminalLine) {
+            return Err(new Error('Failed to hard delete records: stream ended without a terminal line'));
+        }
+
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(terminalLine);
+        } catch (err) {
+            return Err(new Error(`Failed to hard delete records: failed to parse response: ${stringifyError(err)}`));
+        }
+
+        const result = deleteHardAllRecordsTerminalLineSchema.safeParse(parsed);
+        if (!result.success) {
+            return Err(new Error(`Failed to hard delete records: unexpected response ${terminalLine}`));
+        }
+
+        if (result.data.status === 'error') {
+            return Err(new Error(`Failed to hard delete records: ${result.data.error.message}`));
+        }
+        return Ok({ deletedCount: result.data.deletedCount, hasMore: result.data.hasMore });
     }
 
     public async deleteOutdatedRecords({
@@ -262,18 +320,58 @@ export class PersistClient {
         syncJobId: number;
         activityLogId: string;
     }): Promise<Result<DeleteOutdatedRecordsSuccess>> {
-        const res = await this.fetch<{ deletedKeys: string[] }>({
+        const path = `/environment/${environmentId}/connection/${nangoConnectionId}/sync/${syncId}/job/${syncJobId}/outdated`;
+        const response = await httpFetch(`${this.baseUrl}${path}`, {
             method: 'DELETE',
-            path: `/environment/${environmentId}/connection/${nangoConnectionId}/sync/${syncId}/job/${syncJobId}/outdated`,
-            data: {
-                model,
-                activityLogId
-            }
+            headers: {
+                Authorization: `Bearer ${this.bearer}`,
+                'Content-Type': 'application/json',
+                // Tells persist it can stream an NDJSON response. Older runners/lambdas that
+                // don't send this get a single buffered JSON response instead. Remove this
+                // once we have a single code path, i.e. once runner/lambda are fully deployed
+                // with the streaming-aware client.
+                Accept: 'application/x-ndjson'
+            },
+            body: JSON.stringify({ model, activityLogId }),
+            userAgent: this.userAgent
         });
-        if (res.isErr()) {
-            return Err(new Error(`Failed to delete outdated records: ${res.error.message}`));
+
+        if (!response.ok) {
+            const responseData = await response.text();
+            return Err(new Error(`Failed to delete outdated records: ${responseData || 'Request failed with status ' + response.status}`));
         }
-        return res;
+
+        let terminalLine: string | undefined;
+        try {
+            for await (const line of httpStreamNDJson(response)) {
+                if (line.includes('"status":"done"') || line.includes('"status":"error"')) {
+                    terminalLine = line;
+                    break;
+                }
+            }
+        } catch (err) {
+            return Err(new Error(`Failed to delete outdated records: failed to read response: ${stringifyError(err)}`));
+        }
+        if (!terminalLine) {
+            return Err(new Error('Failed to delete outdated records: stream ended without a terminal line'));
+        }
+
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(terminalLine);
+        } catch (err) {
+            return Err(new Error(`Failed to delete outdated records: failed to parse response: ${stringifyError(err)}`));
+        }
+
+        const result = deleteOutdatedRecordsTerminalLineSchema.safeParse(parsed);
+        if (!result.success) {
+            return Err(new Error(`Failed to delete outdated records: unexpected response ${terminalLine}`));
+        }
+
+        if (result.data.status === 'error') {
+            return Err(new Error(`Failed to delete outdated records: ${result.data.error.message}`));
+        }
+        return Ok({ deletedKeys: result.data.deletedKeys });
     }
 
     public async getCursor({
@@ -328,6 +426,28 @@ export class PersistClient {
         });
         if (res.isErr()) {
             return Err(new Error(`Failed to get records: ${res.error.message}`));
+        }
+        return res;
+    }
+
+    public async getAgentSessionResult({
+        environmentId,
+        nangoConnectionId,
+        sessionId,
+        recordId
+    }: {
+        environmentId: number;
+        nangoConnectionId: number;
+        sessionId: string;
+        recordId: string;
+    }): Promise<Result<GetAgentSessionResultSuccess>> {
+        const res = await this.fetch<GetAgentSessionResultSuccess>({
+            method: 'GET',
+            path: `/environment/${environmentId}/connection/${nangoConnectionId}/agent-session-result/${sessionId}`,
+            params: { recordId }
+        });
+        if (res.isErr()) {
+            return Err(new Error(`Failed to get agent session result: ${res.error.message}`));
         }
         return res;
     }

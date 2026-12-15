@@ -4,7 +4,7 @@ import knex from 'knex';
 
 import { projectRoot, retry } from '@nangohq/utils';
 
-import { defaultSchema, getDbConfig } from './getConfig.js';
+import { defaultSchema, getDbConfig, getDbConfigIfSet, isDbConfigured } from './getConfig.js';
 
 import type { Knex } from 'knex';
 
@@ -40,6 +40,7 @@ export class KnexDatabase {
             },
             {
                 maxAttempts: 4,
+                maxWaitMs: Infinity,
                 delayMs: (attempt) => 500 * attempt
             }
         );
@@ -66,6 +67,8 @@ export { db as database };
 export const schema = (): Knex.QueryBuilder => db.knex.queryBuilder();
 
 export const dbNamespace = '_nango_';
+
+export { getDbConfig, getDbConfigIfSet, isDbConfigured };
 
 export type { Knex };
 

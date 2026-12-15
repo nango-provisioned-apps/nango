@@ -11,18 +11,22 @@ Connect to Microsoft Planner with Nango and see data flow in 2 minutes.
 <Steps>
     <Step title="Create the integration">
     In Nango ([free signup](https://app.nango.dev)), go to [Integrations](https://app.nango.dev/dev/integrations) -> _Configure New Integration_ -> _Microsoft Planner_.
+
+    <Note>
+      Nango has a [Nango-managed OAuth app](/guides/auth/overview#nango-managed-oauth-apps) you can use in development and production. Select it when you create the integration.
+    </Note>
     </Step>
     <Step title="Authorize Microsoft Planner">
     Go to [Connections](https://app.nango.dev/dev/connections) -> _Add Test Connection_ -> _Authorize_, then log in to Microsoft Planner. Later, you'll let your users do the same directly from your app.
     </Step>
     <Step title="Call the Microsoft Planner API">
-    Let's make your first request to the Microsoft Planner (Microsoft Graph) API to fetch a list of plans for the authenticated user. Replace the placeholders below with your [secret key](https://app.nango.dev/dev/environment-settings), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
+    Let's make your first request to the Microsoft Planner (Microsoft Graph) API to fetch a list of plans for the authenticated user. Replace the placeholders below with your [Environment API key](/reference/backend/http-api/api-keys), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
     <Tabs>
         <Tab title="cURL">
 
             ```bash
             curl "https://api.nango.dev/proxy/v1.0/me/planner/plans" \
-              -H "Authorization: Bearer <NANGO-SECRET-KEY>" \
+              -H "Authorization: Bearer <NANGO-API-KEY>" \
               -H "Provider-Config-Key: <INTEGRATION-ID>" \
               -H "Connection-Id: <CONNECTION-ID>"
             ```
@@ -36,7 +40,7 @@ Connect to Microsoft Planner with Nango and see data flow in 2 minutes.
         ```typescript
         import { Nango } from '@nangohq/node';
 
-        const nango = new Nango({ secretKey: '<NANGO-SECRET-KEY>' });
+        const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
         const res = await nango.get({
             endpoint: '/v1.0/me/planner/plans',
@@ -49,15 +53,15 @@ Connect to Microsoft Planner with Nango and see data flow in 2 minutes.
         </Tab>
 
     </Tabs>
-    Or fetch credentials dynamically via the [Node SDK](/reference/sdks/node#get-a-connection-with-credentials) or [API](/reference/api/connection/get).
+    Or fetch credentials dynamically via the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
     ✅ You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
 
     <Step title="Implement Nango in your app">
-        Follow our [quickstart](/guides/primitives/auth) to integrate Nango in your app.
+        Follow our [Auth implementation guide](/guides/auth/overview) to integrate Nango in your app.
 
-        To obtain your own production credentials, follow the setup guide linked below.
+        To use your own OAuth app instead of the Nango-managed one, follow the setup guide linked below.
     </Step>
 </Steps>
 
@@ -70,9 +74,9 @@ Register an OAuth app with Microsoft Planner and obtain credentials to connect i
 
 Official docs: [Microsoft Graph Planner API docs](https://learn.microsoft.com/en-us/graph/api/resources/planner-overview)
 
-## 🧩 Pre-built syncs & actions for Microsoft Planner
+## 🧩 Pre-built syncs & tools for Microsoft Planner
 
-Enable them in your dashboard. Extend and customize to fit your needs.
+Explore Nango-provided tools in your dashboard. Extend and customize them to fit your needs.
 
 import PreBuiltUseCases from "/snippets/generated/microsoft-planner/PreBuiltUseCases.mdx"
 

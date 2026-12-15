@@ -2,10 +2,12 @@ import * as z from 'zod';
 
 import type { LambdaRequestType } from '@nangohq/types';
 
-export const nangoPropsSchema = z.object({
-    scriptType: z.enum(['sync', 'action', 'webhook', 'on-event']),
+const nangoPropsBase = z.object({
+    scriptType: z.enum(['function', 'sync', 'action', 'webhook', 'on-event']),
+    execMode: z.enum(['module', 'transform']).optional(),
     host: z.string().optional(),
-    secretKey: z.string().min(1),
+    secretKey: z.string().min(1).optional(),
+    taskAuthToken: z.string().min(1).optional(),
     team: z.object({
         id: z.number(),
         name: z.string().min(1)
@@ -25,6 +27,7 @@ export const nangoPropsSchema = z.object({
     lastSyncDate: z.coerce.date().optional(),
     syncId: z.string().uuid().optional(),
     syncVariant: z.string().optional(),
+    variant: z.string().optional(),
     nangoConnectionId: z.number(),
     syncJobId: z.number().max(Number.MAX_SAFE_INTEGER).optional(),
     track_deletes: z.boolean().optional(),
@@ -52,7 +55,7 @@ export const nangoPropsSchema = z.object({
         sync_type: z.enum(['full', 'incremental']).nullable(),
         webhook_subscriptions: z.array(z.string()).nullable(),
         enabled: z.boolean(),
-        models_json_schema: z.any().nullable(), // JSONSchema7
+        models_json_schema: z.any().nullable().default(null), // JSONSchema7
         sdk_version: z.string().nullable(),
         created_at: z.coerce.date(),
         updated_at: z.coerce.date(),
@@ -80,6 +83,12 @@ export const nangoPropsSchema = z.object({
         .nullable(),
     heartbeatTimeoutSecs: z.number().optional(),
     isCLI: z.boolean().optional(),
+    agentSession: z
+        .object({
+            id: z.uuid(),
+            input: z.object({ recordId: z.uuid() }).optional()
+        })
+        .optional(),
     lifecycle: z
         .object({
             killAfterMs: z.number(),
@@ -93,6 +102,10 @@ export const nangoPropsSchema = z.object({
             custom: z.record(z.string(), z.string()).nullish()
         })
         .optional()
+});
+
+export const nangoPropsSchema = nangoPropsBase.refine((props) => Boolean(props.secretKey) || Boolean(props.taskAuthToken), {
+    message: 'a runner payload needs a secretKey or a taskAuthToken'
 });
 
 const s3RefSchema = z.object({
@@ -116,7 +129,8 @@ const refCodeSchema = z.object({
 export const functionExecutionSchema = z
     .object({
         taskId: z.string(),
-        nangoProps: nangoPropsSchema
+        nangoProps: nangoPropsSchema,
+        internalAuthToken: z.string().optional()
     })
     .and(z.union([inlineCodeSchema, refCodeSchema]));
 

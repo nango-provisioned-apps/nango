@@ -1,15 +1,11 @@
 import { Trash2 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { useSWRConfig } from 'swr';
 
-import { permissions } from '@nangohq/authz';
-import { Button } from '@nangohq/design-system';
+import { LinkButton } from '@nangohq/design-system';
 
 import { PermissionGate } from '@/components/patterns/PermissionGate.js';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog.js';
-import { useEnvironment } from '@/hooks/useEnvironment.js';
 import { usePermissions } from '@/hooks/usePermissions.js';
-import { clearConnectionsCache } from '../../../../../hooks/useConnections.js';
 import { useDeleteIntegration } from '../../../../../hooks/useIntegration.js';
 import { useToast } from '../../../../../hooks/useToast.js';
 
@@ -19,12 +15,9 @@ export const DeleteIntegrationButton: React.FC<{ env: string; integration: ApiIn
     const { toast } = useToast();
     const navigate = useNavigate();
 
-    const { data: environmentData } = useEnvironment(env);
-    const environment = environmentData?.environmentAndAccount?.environment;
     const { can } = usePermissions();
-    const canDeleteIntegration = environment ? can(permissions.canDeleteProdIntegrations) || !environment.is_production : false;
+    const canDeleteIntegration = can('environment:integrations:delete');
 
-    const { mutate, cache } = useSWRConfig();
     const { mutateAsync: deleteIntegration, isPending } = useDeleteIntegration(env, integration.unique_key);
     const { confirm, DialogComponent } = useConfirmDialog();
 
@@ -32,7 +25,6 @@ export const DeleteIntegrationButton: React.FC<{ env: string; integration: ApiIn
         try {
             await deleteIntegration();
             toast({ title: `Integration "${integration.unique_key}" has been deleted`, variant: 'success' });
-            clearConnectionsCache(cache, mutate);
             navigate(`/${env}/integrations`);
         } catch {
             toast({ title: 'Failed to delete integration', variant: 'error' });
@@ -43,9 +35,9 @@ export const DeleteIntegrationButton: React.FC<{ env: string; integration: ApiIn
         <>
             <PermissionGate condition={canDeleteIntegration} asChild>
                 {(allowed) => (
-                    <Button
-                        variant="danger"
-                        size="md"
+                    <LinkButton
+                        tone="danger"
+                        size="lg"
                         loading={isPending}
                         disabled={!allowed}
                         onClick={() =>
@@ -60,8 +52,8 @@ export const DeleteIntegrationButton: React.FC<{ env: string; integration: ApiIn
                         }
                     >
                         <Trash2 />
-                        Delete integration
-                    </Button>
+                        Delete
+                    </LinkButton>
                 )}
             </PermissionGate>
             {DialogComponent}

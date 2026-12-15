@@ -23,6 +23,7 @@ const account: DBTeam = {
     name: 'test',
     uuid: 'whatever',
     found_us: '',
+    has_baa: false,
     created_at: new Date(),
     updated_at: new Date()
 };
@@ -37,6 +38,7 @@ const webhookSettings: DBExternalWebhook = {
     on_auth_refresh_error: true,
     on_sync_error: true,
     on_async_action_completion: true,
+    on_connection_deletion: true,
     created_at: new Date(),
     updated_at: new Date()
 };
@@ -82,6 +84,67 @@ describe('Webhooks: forward notification tests', () => {
             }
         });
         expect(deliverMock).not.toHaveBeenCalled();
+    });
+
+    it('warns on the forward operation when the provider signature was not verified', async () => {
+        const logCtx = {
+            attachSpan: vi.fn(),
+            warn: vi.fn().mockResolvedValue(true),
+            info: vi.fn().mockResolvedValue(true),
+            error: vi.fn().mockResolvedValue(true),
+            success: vi.fn().mockResolvedValue(undefined),
+            failed: vi.fn().mockResolvedValue(undefined)
+        };
+        const createSpy = vi.spyOn(logContextGetter, 'create').mockResolvedValue(logCtx as unknown as Awaited<ReturnType<typeof logContextGetter.create>>);
+
+        await forwardWebhook({
+            connectionIds: ['conn-1'],
+            webhookUrlOverrideByConnectionId: new Map(),
+            account,
+            environment: { name: 'dev', id: 1 } as DBEnvironment,
+            secret,
+            webhookSettings,
+            logContextGetter,
+            integration,
+            payload: { some: 'data' },
+            webhookOriginalHeaders: {},
+            unverified: { reason: 'hubspot_missing_webhook_secret', message: 'This webhook was not verified.' }
+        });
+
+        expect(logCtx.warn).toHaveBeenCalledWith('This webhook was not verified.', {
+            provider: 'hubspot',
+            integration: 'hubspot',
+            reason: 'hubspot_missing_webhook_secret'
+        });
+        createSpy.mockRestore();
+    });
+
+    it('does not warn on the forward operation when the webhook was verified', async () => {
+        const logCtx = {
+            attachSpan: vi.fn(),
+            warn: vi.fn().mockResolvedValue(true),
+            info: vi.fn().mockResolvedValue(true),
+            error: vi.fn().mockResolvedValue(true),
+            success: vi.fn().mockResolvedValue(undefined),
+            failed: vi.fn().mockResolvedValue(undefined)
+        };
+        const createSpy = vi.spyOn(logContextGetter, 'create').mockResolvedValue(logCtx as unknown as Awaited<ReturnType<typeof logContextGetter.create>>);
+
+        await forwardWebhook({
+            connectionIds: ['conn-1'],
+            webhookUrlOverrideByConnectionId: new Map(),
+            account,
+            environment: { name: 'dev', id: 1 } as DBEnvironment,
+            secret,
+            webhookSettings,
+            logContextGetter,
+            integration,
+            payload: { some: 'data' },
+            webhookOriginalHeaders: {}
+        });
+
+        expect(logCtx.warn).not.toHaveBeenCalled();
+        createSpy.mockRestore();
     });
 
     it('closes the log context when there is no URL to send to (no leaked open operation)', async () => {
@@ -279,6 +342,67 @@ describe('Webhooks: forward notification tests', () => {
             { connectionId: 'conn1', sent: 10 },
             { connectionId: 'conn2', sent: 10 }
         ]);
+    });
+
+    it('flags an unverified webhook in the wrapped body and headers', async () => {
+        await forwardWebhook({
+            connectionIds: ['conn1'],
+            webhookUrlOverrideByConnectionId: new Map(),
+            account,
+            environment: { name: 'dev', id: 1 } as DBEnvironment,
+            secret,
+            webhookSettings,
+            logContextGetter,
+            integration,
+            payload: { some: 'data' },
+            webhookOriginalHeaders: {},
+            unverified: { reason: 'hubspot_missing_webhook_secret', message: 'This webhook was not verified.' }
+        });
+
+        expect(deliverMock).toHaveBeenCalledTimes(1);
+        const args = deliverMock.mock.calls[0]![0];
+        expect(args.body).toMatchObject({ connectionId: 'conn1', unverified: true });
+        expect(args.extraHeaders).toEqual({ 'X-Nango-Webhook-Unverified': 'true' });
+    });
+
+    it('flags an unverified webhook in the headers when forwarding the raw payload', async () => {
+        await forwardWebhook({
+            connectionIds: [],
+            webhookUrlOverrideByConnectionId: new Map(),
+            account,
+            environment: { name: 'dev', id: 1 } as DBEnvironment,
+            secret,
+            webhookSettings,
+            logContextGetter,
+            integration,
+            payload: { some: 'data' },
+            webhookOriginalHeaders: {},
+            unverified: { reason: 'hubspot_missing_webhook_secret', message: 'This webhook was not verified.' }
+        });
+
+        expect(deliverMock).toHaveBeenCalledTimes(1);
+        const args = deliverMock.mock.calls[0]![0];
+        expect(args.body).toEqual({ some: 'data' });
+        expect(args.extraHeaders).toEqual({ 'X-Nango-Webhook-Unverified': 'true' });
+    });
+
+    it('does not flag a verified webhook', async () => {
+        await forwardWebhook({
+            connectionIds: ['conn1'],
+            webhookUrlOverrideByConnectionId: new Map(),
+            account,
+            environment: { name: 'dev', id: 1 } as DBEnvironment,
+            secret,
+            webhookSettings,
+            logContextGetter,
+            integration,
+            payload: { some: 'data' },
+            webhookOriginalHeaders: {}
+        });
+
+        const args = deliverMock.mock.calls[0]![0];
+        expect(args.body).not.toHaveProperty('unverified');
+        expect(args.extraHeaders).toBeUndefined();
     });
 
     it('forwards to the per-connection webhook URL override (env secondary is dropped)', async () => {

@@ -1,10 +1,10 @@
 import db from '@nangohq/database';
 import { Err, isCloud, nanoid, Ok } from '@nangohq/utils';
 
-import { gettingStartedService } from '../index.js';
 import { deleteByConfigId as deleteSyncConfigByConfigId, deleteSyncFilesForConfig } from '../services/sync/config/config.service.js';
 import { getEncryptionManager } from '../utils/encryption.manager.js';
 import { NangoError } from '../utils/error.js';
+import * as functionLifecycle from './functions/lifecycle/index.js';
 import { getProvider } from './providers.js';
 import syncManager from './sync/manager.service.js';
 
@@ -57,6 +57,16 @@ class ConfigService {
         }
     }
 
+    async getIntegrationSummary(environment_id: number, providerConfigKey: string): Promise<{ provider: string; display_name: string | null } | null> {
+        const result = await db.readOnly
+            .select('provider', 'display_name')
+            .from<ProviderConfig>(`_nango_configs`)
+            .where({ unique_key: providerConfigKey, environment_id, deleted: false })
+            .first();
+
+        return result ? { provider: result.provider, display_name: result.display_name } : null;
+    }
+
     async getProviderConfig(providerConfigKey: string, environment_id: number, trx = db.readOnly): Promise<ProviderConfig | null> {
         const result = (await trx
             .select('_nango_configs.*', 'providers_shared_credentials.credentials')
@@ -75,10 +85,18 @@ class ConfigService {
             result.oauth_scopes = result.credentials.oauth_scopes;
             result.oauth_client_secret_iv = result.credentials.oauth_client_secret_iv;
             result.oauth_client_secret_tag = result.credentials.oauth_client_secret_tag;
+            if (result.credentials.app_link) {
+                result.app_link = result.credentials.app_link;
+            }
         }
         delete result.credentials;
 
         return getEncryptionManager().decryptProviderConfig(result);
+    }
+
+    async listIntegrationKeys(trx: Knex, environment_id: number): Promise<string[]> {
+        const results = await trx.select('unique_key').from<ProviderConfig>(`_nango_configs`).where({ environment_id, deleted: false });
+        return results.map((result: Pick<ProviderConfig, 'unique_key'>) => result.unique_key);
     }
 
     async listProviderConfigs(trx: Knex, environment_id: number): Promise<ProviderConfig[]> {
@@ -98,6 +116,9 @@ class ConfigService {
                     result.oauth_scopes = result.credentials.oauth_scopes;
                     result.oauth_client_secret_iv = result.credentials.oauth_client_secret_iv;
                     result.oauth_client_secret_tag = result.credentials.oauth_client_secret_tag;
+                    if (result.credentials.app_link) {
+                        result.app_link = result.credentials.app_link;
+                    }
                 }
                 delete result.credentials;
                 return getEncryptionManager().decryptProviderConfig(result);
@@ -126,8 +147,8 @@ class ConfigService {
     }
 
     async createProviderConfig(config: DBCreateIntegration, provider: Provider): Promise<IntegrationConfig | null> {
-        const configToInsert = config.oauth_client_secret ? getEncryptionManager().encryptProviderConfig(config as ProviderConfig) : config;
-        configToInsert.missing_fields = this.validateProviderConfig(provider.auth_mode, config as ProviderConfig);
+        const configToInsert = getEncryptionManager().encryptProviderConfig(config as ProviderConfig);
+        configToInsert.missing_fields = this.validateProviderConfig(provider.auth_mode, config as ProviderConfig, provider);
         if (!configToInsert.oauth_scopes && provider.default_scopes?.length) {
             configToInsert.oauth_scopes = provider.default_scopes.join(',');
         }
@@ -202,8 +223,17 @@ class ConfigService {
         id: number;
         environmentId: number;
         providerConfigKey: string;
-        orchestrator: Orchestrator;
+        orchestrator: Pick<Orchestrator, 'deleteSync' | 'deleteFunctionSchedules'>;
     }): Promise<boolean> {
+        const functionsDeletion = await functionLifecycle.deleteForIntegration(db.knex, {
+            integrationConfigId: id,
+            environmentId,
+            orchestrator
+        });
+        if (functionsDeletion.isErr()) {
+            throw functionsDeletion.error;
+        }
+
         // TODO: might be useless since we are dropping the data after a while
         await syncManager.deleteSyncsByProviderConfig(environmentId, providerConfigKey, orchestrator);
 
@@ -213,8 +243,6 @@ class ConfigService {
 
         // TODO: might be useless since we are dropping the data after a while
         await deleteSyncConfigByConfigId(id);
-
-        await gettingStartedService.deleteMetaByIntegrationId(db.knex, id);
 
         const updated = await db.knex.from<ProviderConfig>(`_nango_configs`).where({ id, deleted: false }).update({ deleted: true, deleted_at: new Date() });
         if (updated <= 0) {
@@ -231,7 +259,7 @@ class ConfigService {
 
     async editProviderConfig(config: ProviderConfig, provider: Provider): Promise<DBIntegrationCrypted> {
         const encrypted = getEncryptionManager().encryptProviderConfig(config);
-        encrypted.missing_fields = this.validateProviderConfig(provider.auth_mode, config);
+        encrypted.missing_fields = this.validateProviderConfig(provider.auth_mode, config, provider);
         encrypted.updated_at = new Date();
 
         const res = await db.knex
@@ -332,11 +360,15 @@ class ConfigService {
         }
     ];
 
-    validateProviderConfig(authMode: AuthModeType, providerConfig: ProviderConfig): string[] {
+    validateProviderConfig(authMode: AuthModeType, providerConfig: ProviderConfig, provider?: Provider): string[] {
         if (providerConfig.shared_credentials_id) {
             return [];
         }
-        return this.VALIDATION_RULES.flatMap((rule) => (rule.modes.includes(authMode) && !rule.isValid(providerConfig) ? [rule.field] : []));
+        // public OAuth 2.0 clients need no client secret.
+        const publicClient = provider?.auth_mode === 'OAUTH2' && provider.token_request_auth_method === 'none';
+        return this.VALIDATION_RULES.flatMap((rule) =>
+            rule.modes.includes(authMode) && !(publicClient && rule.field === 'oauth_client_secret') && !rule.isValid(providerConfig) ? [rule.field] : []
+        );
     }
 }
 

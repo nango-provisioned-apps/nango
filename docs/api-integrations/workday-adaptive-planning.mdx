@@ -18,18 +18,18 @@ Connect to Workday Adaptive Planning with Nango and see data flow in 2 minutes.
     <Step title="Call the Workday Adaptive Planning API">
         The Adaptive Planning API uses XML-based requests. Authentication requires passing the `AdaptiveAPIAccessToken` (stored in your Nango connection) inside the XML `credentials` element — Basic auth with username/password won't work.
 
-        Replace the placeholders below with your [secret key](https://app.nango.dev/dev/environment-settings), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
+        Replace the placeholders below with your [Environment API key](/reference/backend/http-api/api-keys), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
         <Tabs>
             <Tab title="cURL">
 
                 ```bash
                 # Step 1: Retrieve the AdaptiveAPIAccessToken from Nango
                 TOKEN=$(curl -s "https://api.nango.dev/connection/<CONNECTION-ID>?provider_config_key=<INTEGRATION-ID>" \
-                  -H "Authorization: Bearer <NANGO-SECRET-KEY>" | jq -r '.credentials.token')
+                  -H "Authorization: Bearer <NANGO-API-KEY>" | jq -r '.credentials.token')
 
                 # Step 2: Use the token in an Adaptive Planning XML API request
                 curl -X POST "https://api.nango.dev/proxy/api/v40" \
-                  -H "Authorization: Bearer <NANGO-SECRET-KEY>" \
+                  -H "Authorization: Bearer <NANGO-API-KEY>" \
                   -H "Provider-Config-Key: <INTEGRATION-ID>" \
                   -H "Connection-Id: <CONNECTION-ID>" \
                   -H "Content-Type: application/xml" \
@@ -49,7 +49,7 @@ Connect to Workday Adaptive Planning with Nango and see data flow in 2 minutes.
             ```typescript
             import { Nango } from '@nangohq/node';
 
-            const nango = new Nango({ secretKey: '<NANGO-SECRET-KEY>' });
+            const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
             // Step 1: Retrieve the AdaptiveAPIAccessToken from the Nango connection
             const connection = await nango.getConnection('<INTEGRATION-ID>', '<CONNECTION-ID>');
@@ -73,20 +73,20 @@ Connect to Workday Adaptive Planning with Nango and see data flow in 2 minutes.
             </Tab>
         </Tabs>
 
-        Or fetch credentials with the [Node SDK](/reference/sdks/node#get-a-connection-with-credentials) or [API](/reference/api/connection/get).
+        Or fetch credentials with the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
         ✅ You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
 
     <Step title="Implement Nango in your app">
-        Follow our [Auth implementation guide](/guides/primitives/auth) to integrate Nango in your app.
+        Follow our [Auth implementation guide](/guides/auth/overview) to integrate Nango in your app.
 
         To set up your own credentials, follow the setup guide linked below.
     </Step>
 </Steps>
 
 <Tip>
-Next step: [Embed the auth flow](/guides/primitives/auth) in your app to let your users connect their Workday Adaptive Planning accounts.
+Next step: [Embed the auth flow](/guides/auth/overview) in your app to let your users connect their Workday Adaptive Planning accounts.
 </Tip>
 
 ## 📚 Workday Adaptive Planning Integration Guides
@@ -98,9 +98,9 @@ Learn what credentials you need and how to authenticate with Workday Adaptive Pl
 
 Official docs: [Workday API documentation](https://doc.workday.com/adaptive-planning/en-us/workday-adaptive-planning-documentation/integration/managing-data-integration/api-documentation/understanding-the-adaptive-planning-rest-api/bit1623710301264.html?toc=13.1.4.1.3)
 
-## 🧩 Pre-built syncs & actions for Workday Adaptive Planning
+## 🧩 Pre-built syncs & tools for Workday Adaptive Planning
 
-Enable them in your dashboard. Extend and customize to fit your needs.
+Explore Nango-provided tools in your dashboard. Extend and customize them to fit your needs.
  
 import PreBuiltUseCases from "/snippets/generated/workday-adaptive-planning/PreBuiltUseCases.mdx"
 

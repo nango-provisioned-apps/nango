@@ -1,11 +1,9 @@
 import { AlertTriangle } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
-import { permissions } from '@nangohq/authz';
-import { FieldLabel } from '@nangohq/design-system';
+import { Alert, AlertDescription } from '@nangohq/design-system';
 
 import { EditableInput } from '@/components/patterns/EditableInput';
-import { Alert, AlertDescription } from '@/components/ui/Alert';
 import { InfoTooltip } from '@/components/ui/InfoTooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/Select';
 import { usePatchIntegration } from '@/hooks/useIntegration';
@@ -13,8 +11,9 @@ import { usePermissions } from '@/hooks/usePermissions';
 import { useToast } from '@/hooks/useToast';
 import { useStore } from '@/store';
 import { isIntegrationConfigFieldVisible } from '@/utils/integrationConfig';
+import { SettingsField } from './SettingsLayout';
 
-import type { ApiEnvironment, GetIntegration, SimplifiedJSONSchema } from '@nangohq/types';
+import type { GetIntegration, SimplifiedJSONSchema } from '@nangohq/types';
 
 type FieldEntry = [string, SimplifiedJSONSchema];
 
@@ -52,16 +51,13 @@ function buildValidator(definition: SimplifiedJSONSchema): (value: string) => st
  * `integration_config` and pre-filled from the integration's stored `custom` values. Each field saves
  * independently (text fields via the inline edit/save pattern, enum fields on selection change).
  */
-export const CustomIntegrationSettings: React.FC<{ data: GetIntegration['Success']['data']; environment: ApiEnvironment }> = ({
-    data: { integration, template },
-    environment
-}) => {
+export const CustomIntegrationSettings: React.FC<{ data: GetIntegration['Success']['data'] }> = ({ data: { integration, template } }) => {
     const env = useStore((state) => state.env);
     const { toast } = useToast();
     const { can } = usePermissions();
     const { mutateAsync: patchIntegration } = usePatchIntegration(env, integration.unique_key);
 
-    const canEdit = !environment.is_production || can(permissions.canWriteProdIntegrations);
+    const canEdit = can('environment:integrations:update');
 
     const schemaMap = template.integration_config ?? {};
 
@@ -104,13 +100,14 @@ export const CustomIntegrationSettings: React.FC<{ data: GetIntegration['Success
     };
 
     return (
-        <div className="flex flex-col gap-10">
+        <div className="flex flex-col gap-6">
             {visibleFields.map(([name, definition]) => (
-                <div key={name} className="flex flex-col gap-2">
-                    <div className="flex gap-2 items-center">
-                        <FieldLabel htmlFor={name}>{definition.title}</FieldLabel>
-                        {definition.description && <InfoTooltip>{definition.description}</InfoTooltip>}
-                    </div>
+                <SettingsField
+                    key={name}
+                    label={definition.title}
+                    htmlFor={name}
+                    info={definition.description ? <InfoTooltip size="sm">{definition.description}</InfoTooltip> : undefined}
+                >
                     {definition.enum && definition.enum.length > 0 ? (
                         <EnumField name={name} definition={definition} initialValue={integration.custom?.[name]} onSave={saveField} canEdit={canEdit} />
                     ) : (
@@ -125,7 +122,7 @@ export const CustomIntegrationSettings: React.FC<{ data: GetIntegration['Success
                             canRead={canEdit}
                         />
                     )}
-                </div>
+                </SettingsField>
             ))}
         </div>
     );

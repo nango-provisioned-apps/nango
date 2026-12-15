@@ -1,6 +1,6 @@
 import tracer from 'dd-trace';
 
-import { connectionService, localFileService, remoteFileService } from '@nangohq/shared';
+import { connectionService, isTemplatesZeroPath, localFileService, remoteFileService } from '@nangohq/shared';
 import { Err, integrationFilesAreRemote, isCloud, Ok, stringifyError } from '@nangohq/utils';
 
 import { getRuntimeAdapter } from '../../runtime/runtimes.js';
@@ -14,14 +14,16 @@ export async function startScript({
     taskId,
     nangoProps,
     routingContext,
-    input,
-    logCtx
+    arg,
+    logCtx,
+    code
 }: {
     taskId: string;
     nangoProps: NangoProps;
     routingContext: RoutingContext;
-    input?: JsonValue | undefined;
+    arg?: JsonValue | undefined;
     logCtx: LogContext;
+    code?: string | undefined;
 }): Promise<Result<void>> {
     return tracer.trace(
         'runScript',
@@ -37,14 +39,7 @@ export async function startScript({
         },
         async (span) => {
             try {
-                const integrationData = { fileLocation: nangoProps.syncConfig.file_location };
-                const script: string | null =
-                    isCloud || integrationFilesAreRemote
-                        ? await tracer.trace('runScript.getFile', async () => remoteFileService.getFile(integrationData.fileLocation))
-                        : localFileService.getIntegrationFile({
-                              syncConfig: nangoProps.syncConfig,
-                              providerConfigKey: nangoProps.providerConfigKey
-                          });
+                const script = code ?? (await getDeployedScript(nangoProps));
 
                 if (!script) {
                     throw new Error(`Unable to find integration file`);
@@ -61,7 +56,7 @@ export async function startScript({
                     taskId,
                     nangoProps,
                     code: script,
-                    codeParams: (input as object) || {},
+                    codeParams: (arg as object) || {},
                     routingContext
                 });
 
@@ -79,4 +74,15 @@ export async function startScript({
             }
         }
     );
+}
+
+async function getDeployedScript(nangoProps: NangoProps): Promise<string | null> {
+    const fileLocation = nangoProps.syncConfig.file_location;
+    return isCloud || integrationFilesAreRemote || isTemplatesZeroPath(fileLocation)
+        ? await tracer.trace('runScript.getFile', async () => remoteFileService.getFile(fileLocation))
+        : localFileService.getIntegrationFile({
+              syncConfig: nangoProps.syncConfig,
+              providerConfigKey: nangoProps.providerConfigKey,
+              scriptType: nangoProps.scriptType
+          });
 }

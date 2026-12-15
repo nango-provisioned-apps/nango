@@ -5,7 +5,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import db from '@nangohq/database';
 import { seeders } from '@nangohq/shared';
 
-import { isError, isSuccess, runServer, shouldBeProtected } from '../../utils/tests.js';
+import { CONNECT_SESSION_BINDING_COOKIE } from '../../utils/connectSessionBinding.js';
+import { authenticateUser, isError, isSuccess, runServer, shouldBeProtected } from '../../utils/tests.js';
 
 import type { DBConnectSession } from '../../services/connectSession.service.js';
 import type { DBCustomerKey, DBEndUser, DBEnvironment, DBPlan, DBTeam, DBUser } from '@nangohq/types';
@@ -35,6 +36,47 @@ describe(`POST ${endpoint}`, () => {
         });
 
         shouldBeProtected(res);
+    });
+
+    it('should enforce the connection cap for normal sessions but not preview sessions', async () => {
+        const { env, apiKey, plan, user } = await seeders.seedAccountEnvAndUser();
+        await db.knex('plans').where({ id: plan.id }).update({ connections_max: 0 });
+
+        const normalSession = await api.fetch(endpoint, {
+            method: 'POST',
+            token: apiKey.secret,
+            body: { end_user: { id: 'capped-user', email: 'capped@example.com' } }
+        });
+        isError(normalSession.json);
+        expect(normalSession.json.error.code).toBe('resource_capped');
+
+        const dashboardSession = await authenticateUser(api, user);
+        const previewSession = await api.fetch('/api/v1/connect/sessions', {
+            method: 'POST',
+            query: { env: env.name },
+            session: dashboardSession,
+            body: {
+                is_preview: true,
+                end_user: { id: 'preview-user', email: 'preview@nango.dev' }
+            }
+        });
+        isSuccess(previewSession.json);
+    });
+
+    it('should bind dashboard sessions to the requesting browser', async () => {
+        const dashboardSession = await authenticateUser(api, seed.user);
+        const res = await api.fetch('/api/v1/connect/sessions', {
+            method: 'POST',
+            query: { env: seed.env.name },
+            session: dashboardSession,
+            body: { end_user: { id: 'dashboard-user', email: 'dashboard@nango.dev' } }
+        });
+        isSuccess(res.json);
+
+        const cookie = res.res.headers.getSetCookie().find((c) => c.startsWith(`${CONNECT_SESSION_BINDING_COOKIE}=`));
+        expect(cookie).toContain(`${CONNECT_SESSION_BINDING_COOKIE}=${res.json.data.browser_binding_token};`);
+        expect(cookie).toContain('HttpOnly');
+        expect(cookie).toContain('SameSite=Lax');
     });
 
     it('should fail if no endUser', async () => {
@@ -155,6 +197,7 @@ describe(`POST ${endpoint}`, () => {
         expect(res.json).toStrictEqual<typeof res.json>({
             data: {
                 expires_at: expect.toBeIsoDate(),
+                browser_binding_token: expect.any(String),
                 connect_link: expect.any(String),
                 token: expect.any(String)
             }
@@ -179,6 +222,7 @@ describe(`POST ${endpoint}`, () => {
         expect(res.json).toStrictEqual<typeof res.json>({
             data: {
                 expires_at: expect.toBeIsoDate(),
+                browser_binding_token: expect.any(String),
                 connect_link: expect.any(String),
                 token: expect.any(String)
             }
@@ -242,6 +286,7 @@ describe(`POST ${endpoint}`, () => {
             expect(res.json).toStrictEqual<typeof res.json>({
                 data: {
                     expires_at: expect.toBeIsoDate(),
+                    browser_binding_token: expect.any(String),
                     connect_link: expect.any(String),
                     token: expect.any(String)
                 }
@@ -296,6 +341,7 @@ describe(`POST ${endpoint}`, () => {
             expect(res.json).toStrictEqual<typeof res.json>({
                 data: {
                     expires_at: expect.toBeIsoDate(),
+                    browser_binding_token: expect.any(String),
                     connect_link: expect.any(String),
                     token: expect.any(String)
                 }
@@ -323,6 +369,7 @@ describe(`POST ${endpoint}`, () => {
             expect(res.json).toStrictEqual<typeof res.json>({
                 data: {
                     expires_at: expect.toBeIsoDate(),
+                    browser_binding_token: expect.any(String),
                     connect_link: expect.any(String),
                     token: expect.any(String)
                 }
@@ -389,6 +436,7 @@ describe(`POST ${endpoint}`, () => {
             expect(res.json).toStrictEqual<typeof res.json>({
                 data: {
                     expires_at: expect.toBeIsoDate(),
+                    browser_binding_token: expect.any(String),
                     connect_link: expect.any(String),
                     token: expect.any(String)
                 }

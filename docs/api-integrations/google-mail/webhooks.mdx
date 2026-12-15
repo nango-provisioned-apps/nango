@@ -53,8 +53,12 @@ Click on the default subscription for your topic (if one was created) or create 
 
 1. **Delivery type**: Set as push
 2. **Endpoint URL**: Copy the webhook URL from your Gmail integration page in the Nango dashboard, under the **Webhook URL** section.
-3. **Authentication** (recommended): Enable authentication and configure a service account for added security.
+3. **Authentication** (required): Enable authentication and configure a service account. Set the audience to your Nango webhook URL from the previous step. Google then signs every push with an OIDC JWT that Nango verifies.
 4. **Save the changes**
+
+<Warning>
+Nango rejects a push that arrives with no `Authorization` header, and the notification is not forwarded to your app. A subscription created without authentication will silently deliver nothing.
+</Warning>
 
 ### 4. Activate the watch subscription
 
@@ -71,7 +75,7 @@ curl -X POST "https://www.googleapis.com/gmail/v1/users/me/watch" \
   }'
 ```
 
-You can automate this for new connections with a [post-connection-creation script](/implementation-guides/use-cases/implement-event-handler):
+You can automate this for new connections with a [post-connection-creation script](/getting-started/use-cases/implement-event-handler):
 
 ```typescript
 import { createOnEvent, ProxyConfiguration } from 'nango';
@@ -86,7 +90,7 @@ export default createOnEvent({
             data: {
                 labelIds: ['INBOX'],
                 // Replace with your full topic name from the Pub/Sub setup (step 1)
-                // Ideally, you should set the value to be read from the Nango env variables (https://nango.dev/docs/reference/functions#environment-variables)
+                // Ideally, you should set the value to be read from the Nango env variables (https://nango.dev/docs/reference/functions/functions-sdk#environment-variables)
                 topicName: 'projects/<PROJECT_ID>/topics/<TOPIC_ID>',
                 labelFilterBehavior: 'INCLUDE',
             },
@@ -121,7 +125,7 @@ export default createSync({
             data: {
                 labelIds: ['INBOX'],
                 // Replace with your full topic name from the Pub/Sub setup (step 1)
-                // Ideally, you should set the value to be read from the Nango env variables (https://nango.dev/docs/reference/functions#environment-variables)
+                // Ideally, you should set the value to be read from the Nango env variables (https://nango.dev/docs/reference/functions/functions-sdk#environment-variables)
                 topicName: 'projects/<PROJECT_ID>/topics/<TOPIC_ID>',
                 labelFilterBehavior: 'INCLUDE',
             },
@@ -192,7 +196,7 @@ Once you receive the webhook, trigger your existing sync for that connection:
 
 ```bash
 curl -X POST "https://api.nango.dev/sync/trigger" \
-  -H "Authorization: Bearer <NANGO_SECRET_KEY>" \
+  -H "Authorization: Bearer <NANGO-API-KEY>" \
   -H "Content-Type: application/json" \
   -d '{
     "sync_mode": "incremental",
@@ -207,7 +211,7 @@ With webhooks triggering syncs in real time, you can reduce your sync frequency 
 <Note>
 If you prefer Nango to automatically run a sync when the webhook arrives (instead of forwarding it to your app), you can enable webhook processing in a sync script using `webhookSubscriptions` and `onWebhook`. For Gmail, subscribe to `'*'` and decode `payload.message.data` to get `historyId`.
 
-See: [Real-time syncs](/implementation-guides/use-cases/syncs/realtime-syncs)
+See: [Real-time syncs](/guides/syncs/realtime-syncs)
 </Note>
 
 ## Connection matching
@@ -227,7 +231,7 @@ For **existing connections** created before this feature was available, you have
 
 ```bash
 curl -X PATCH "https://api.nango.dev/connections/metadata" \
-  -H "Authorization: Bearer <NANGO_SECRET_KEY>" \
+  -H "Authorization: Bearer <NANGO-API-KEY>" \
   -H "Content-Type: application/json" \
   -d '{
     "connection_id": "<CONNECTION_ID>",
@@ -236,7 +240,7 @@ curl -X PATCH "https://api.nango.dev/connections/metadata" \
   }'
 ```
 
-To do this in bulk, iterate over the [list connections](/reference/api/connection/list) response and [update the metadata](/reference/api/connection/update-metadata) for each one.
+To do this in bulk, iterate over the [list connections](/reference/backend/http-api/connections/list) response and [update the metadata](/reference/backend/http-api/connections/update-metadata) for each one.
 
 <Warning>
 If Nango cannot match the incoming webhook to a connection (because it can't find a matching hash/email in `connection_config` or `metadata`), the webhook will still be received but won't include a `connectionId` in the forwarded payload.

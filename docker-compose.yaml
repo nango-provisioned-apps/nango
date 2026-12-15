@@ -19,7 +19,6 @@ services:
         # https://hub.docker.com/r/nangohq/nango-server/tags
         image: nangohq/nango-server:hosted
         container_name: nango-server
-        platform: linux/amd64
         environment:
             - NANGO_ENCRYPTION_KEY
             - NANGO_DB_USER
@@ -36,6 +35,7 @@ services:
             - NANGO_SERVER_URL=${NANGO_SERVER_URL:-http://localhost:3003}
             - NANGO_PUBLIC_SERVER_URL=${NANGO_PUBLIC_SERVER_URL:-http://localhost:3000}
             - FLAG_AUTH_ENABLED
+            - AUTH_ALLOW_SIGNUP
             - NANGO_DASHBOARD_USERNAME
             - NANGO_DASHBOARD_PASSWORD
             - LOG_LEVEL=${LOG_LEVEL:-info}
@@ -45,6 +45,8 @@ services:
             - NANGO_LOGS_ES_URL=${NANGO_LOGS_ES_URL:-http://nango-elasticsearch:9200}
             - NANGO_LOGS_ES_USER
             - NANGO_LOGS_ES_PWD
+            - NANGO_LOGS_ES_API_KEY
+            - NANGO_LOGS_ES_RETENTION_DAYS
             - FLAG_SERVE_CONNECT_UI=${FLAG_SERVE_CONNECT_UI:-true}
             - NANGO_PUBLIC_CONNECT_URL
         volumes:

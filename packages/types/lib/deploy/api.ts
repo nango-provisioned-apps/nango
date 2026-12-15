@@ -1,5 +1,6 @@
 import type { ApiEndpoint, ApiError } from '../api.js';
 import type { AuditPolicy } from '../audit-trail/event.js';
+import type { FunctionReconciliationScope } from '../functions/api.js';
 import type { OnEventType } from '../scripts/on-events/api.js';
 import type { FunctionSource } from '../syncConfigs/db.js';
 import type { CLIDeployFlowConfig, OnEventScriptsByProvider } from './incomingFlow.js';
@@ -15,13 +16,25 @@ export type PostDeployConfirmation = ApiEndpoint<{
         onEventScriptsByProvider?: OnEventScriptsByProvider[] | undefined;
         reconcile: boolean;
         debug: boolean;
+        /** @deprecated Use reconciliationScope. */
         deployMode?: 'all' | 'single' | 'integration';
+        reconciliationScope?: FunctionReconciliationScope | undefined;
         /** @deprecated Use CLIDeployFlowConfig.models_json_schema */
         jsonSchema?: JSONSchema7 | undefined;
         sdkVersion?: string | undefined;
     };
     Success: ScriptDifferences;
 }>;
+
+export type DeployErrorCode =
+    | 'concurrent_deployment'
+    | 'unknown_provider_config'
+    | 'invalid_previous_sync_version'
+    | 'deploy_script_security_rejected'
+    | 'deploy_missing_json_schema_model'
+    | 'file_upload_error'
+    | 'error_creating_sync_config'
+    | 'error_updating_sync_schedule_frequency';
 
 export type PostDeploy = ApiEndpoint<{
     Audit: AuditPolicy<'function', 'deployed', 'environment'>;
@@ -33,13 +46,16 @@ export type PostDeploy = ApiEndpoint<{
         nangoYamlBody: string;
         reconcile: boolean;
         debug: boolean;
+        /** @deprecated Use reconciliationScope. */
         deployMode?: 'all' | 'single' | 'integration';
+        reconciliationScope?: FunctionReconciliationScope | undefined;
         /** @deprecated Use CLIDeployFlowConfig.models_json_schema */
         jsonSchema?: JSONSchema7 | undefined;
         sdkVersion?: string | undefined;
         source?: FunctionSource | undefined;
     };
     Success: SyncDeploymentResult[];
+    Error: ApiError<'legacy_actions_deprecated' | DeployErrorCode>;
 }>;
 
 export type PostDeployInternal = ApiEndpoint<{
@@ -55,12 +71,14 @@ export type PostDeployInternal = ApiEndpoint<{
         nangoYamlBody: string;
         reconcile: boolean;
         debug: boolean;
+        /** @deprecated Use reconciliationScope. */
         deployMode?: 'all' | 'single' | 'integration';
+        reconciliationScope?: FunctionReconciliationScope | undefined;
         /** @deprecated Use CLIDeployFlowConfig.models_json_schema */
         jsonSchema?: JSONSchema7 | undefined;
         sdkVersion?: string | undefined;
     };
-    Error: ApiError<'forbidden'> | ApiError<'environment_creation_error'>;
+    Error: ApiError<'forbidden' | 'environment_creation_error' | DeployErrorCode>;
     Success: SyncDeploymentResult[];
 }>;
 

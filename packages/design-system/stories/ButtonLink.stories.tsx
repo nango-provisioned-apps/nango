@@ -6,7 +6,7 @@ import type { Meta, StoryObj } from '@storybook/react-vite';
 
 const meta: Meta<typeof ButtonLink> = {
     component: ButtonLink,
-    title: 'Components/UI/ButtonLink',
+    title: 'App Components/UI/ButtonLink',
     parameters: { layout: 'padded' },
     decorators: [
         (Story) => (
@@ -19,8 +19,8 @@ const meta: Meta<typeof ButtonLink> = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const VARIANTS = ['primary', 'secondary', 'outline', 'ghost', 'danger', 'link-danger'] as const;
-const SIZES = ['2xs', 'xs', 'sm', 'md', 'lg'] as const;
+const VARIANTS = ['primary', 'secondary', 'outline', 'ghost', 'danger'] as const;
+const SIZES = ['xs', 'sm', 'md', 'lg'] as const;
 
 export const AllVariants: Story = {
     name: 'All variants',

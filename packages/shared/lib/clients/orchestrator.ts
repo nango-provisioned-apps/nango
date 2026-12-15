@@ -1,12 +1,13 @@
 import tracer from 'dd-trace';
 import ddtags from 'dd-trace/ext/tags.js';
-import ms from 'ms';
 import { v4 as uuid } from 'uuid';
 
 import db from '@nangohq/database';
 import { getFlags } from '@nangohq/feature-flags';
-import { Err, errorToObject, getCheckpointKey, getFrequencyMs, Ok, stringifyError } from '@nangohq/utils';
+import { maxScheduleNamesPerSearch } from '@nangohq/nango-orchestrator';
+import { Err, errorToObject, getCheckpointKey, getFrequencyMs, MIN_SYNC_FREQUENCY_MS, Ok, stringifyError } from '@nangohq/utils';
 
+import { envs } from '../env.js';
 import { hardDeleteCheckpoints } from '../index.js';
 import { SyncCommand, SyncStatus } from '../models/index.js';
 import { LogActionEnum } from '../models/Telemetry.js';
@@ -21,22 +22,77 @@ import type { NangoIntegrationData, Sync } from '../models/index.js';
 import type { Config as ProviderConfig } from '../models/Provider.js';
 import type { LogContext, LogContextGetter, LogContextOrigin } from '@nangohq/logs';
 import type {
+    ClientError,
+    ExecuteActionAsyncProps,
     ExecuteActionProps,
+    ExecuteActionReturn,
     ExecuteAsyncReturn,
+    ExecuteFunctionProps,
+    ExecuteFunctionReturn,
     ExecuteOnEventProps,
     ExecuteReturn,
     ExecuteSyncProps,
     ExecuteWebhookProps,
+    GetOutputReturn,
     OrchestratorSchedule,
     OrchestratorTask,
     RecurringProps,
     SchedulesReturn,
+    TaskOutput,
     VoidReturn
 } from '@nangohq/nango-orchestrator';
 import type { RecordCount } from '@nangohq/records';
-import type { AsyncActionResponse, ConnectionInternal, ConnectionJobs, DBConnection, DBConnectionDecrypted, DBSyncConfig } from '@nangohq/types';
+import type {
+    AsyncActionResponse,
+    AsyncFunctionResponse,
+    ConnectionInternal,
+    ConnectionJobs,
+    DBConnection,
+    DBConnectionDecrypted,
+    DBEnvironment,
+    DBFunctionInstance,
+    DBSyncConfig,
+    FunctionTrigger
+} from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
 import type { JsonValue } from 'type-fest';
+
+/** The caller's part of a debounce key. The client adds the environment, the connection and the function in front of it. */
+export interface CallerDebounce {
+    key: string;
+    ttlMs: number;
+}
+
+/** The outcome of the earlier execution that holds a debounce key. */
+export type DebouncedExecution =
+    | { status: 'succeeded'; completedAt: string; output: JsonValue }
+    | { status: 'failed'; completedAt: string | undefined; error: NangoError };
+
+const debounceNotSupportedMessage = 'Debounce is not supported for asynchronous executions or executions with retries';
+
+const failedTaskErrors = new Set(['task_failed_error', 'task_expired_error', 'task_cancelled_error']);
+
+function debouncedExecution(
+    res: Result<{ output: JsonValue; debounced: boolean; completedAt: string } | { kind: 'scheduled' }, ClientError>,
+    toNangoError: (err: ClientError) => NangoError
+): DebouncedExecution | null {
+    if (res.isOk()) {
+        return 'debounced' in res.value && res.value.debounced ? { status: 'succeeded', completedAt: res.value.completedAt, output: res.value.output } : null;
+    }
+    return res.error.debounced && failedTaskErrors.has(res.error.name)
+        ? { status: 'failed', completedAt: res.error.completedAt, error: toNangoError(res.error) }
+        : null;
+}
+
+function functionError(err: ClientError): NangoError {
+    return deserializeNangoError(err.payload) || new NangoError('function_failure', { error: err.message, ...(err.payload ? { payload: err.payload } : {}) });
+}
+
+function actionError(err: ClientError): NangoError {
+    return (
+        deserializeNangoError(err.payload) || new NangoError('action_script_failure', { error: err.message, ...(err.payload ? { payload: err.payload } : {}) })
+    );
+}
 
 export interface RecordsServiceInterface {
     deleteRecords({
@@ -50,26 +106,57 @@ export interface RecordsServiceInterface {
         model: string;
         mode: 'hard' | 'soft' | 'prune';
     }): Promise<Result<{ count: number; lastCursor: string | null }>>;
-    getCountsByModel({ connectionId, environmentId }: { connectionId: number; environmentId: number }): Promise<Result<Record<string, RecordCount>>>;
+    getCountsByModel({
+        connectionId,
+        environmentId,
+        models
+    }: {
+        connectionId: number;
+        environmentId: number;
+        models?: string[] | undefined;
+    }): Promise<Result<Record<string, RecordCount>>>;
 }
 
 // TODO: move to @nangohq/types (with the rest of the ochestrator public types)
 export interface OrchestratorClientInterface {
     recurring(props: RecurringProps): Promise<Result<{ scheduleId: string }>>;
-    executeAction(props: ExecuteActionProps): Promise<ExecuteReturn>;
-    executeActionAsync(props: ExecuteActionProps): Promise<ExecuteAsyncReturn>;
+    recurring(props: RecurringProps[]): Promise<Result<{ scheduleIds: string[] }>>;
+    deleteSchedules({ scheduleNames }: { scheduleNames: string[] }): Promise<VoidReturn>;
+    executeAction(props: ExecuteActionProps): Promise<ExecuteActionReturn>;
+    executeActionAsync(props: ExecuteActionAsyncProps): Promise<ExecuteAsyncReturn>;
+    executeFunction(props: ExecuteFunctionProps): Promise<ExecuteFunctionReturn>;
     executeWebhook(props: ExecuteWebhookProps): Promise<ExecuteReturn>;
     executeOnEvent(props: ExecuteOnEventProps & { async: boolean }): Promise<VoidReturn>;
     executeSync(props: ExecuteSyncProps): Promise<VoidReturn>;
     pauseSync({ scheduleName }: { scheduleName: string }): Promise<VoidReturn>;
-    unpauseSync({ scheduleName }: { scheduleName: string }): Promise<VoidReturn>;
+    unpauseSync({ scheduleName, preserveIfPaused }: { scheduleName: string; preserveIfPaused?: boolean | undefined }): Promise<VoidReturn>;
     deleteSync({ scheduleName }: { scheduleName: string }): Promise<VoidReturn>;
     deleteSyncs({ scheduleNames }: { scheduleNames: string[] }): Promise<VoidReturn>;
     updateSyncFrequency({ scheduleName, frequencyMs }: { scheduleName: string; frequencyMs: number }): Promise<VoidReturn>;
     cancel({ taskId, reason }: { taskId: string; reason: string }): Promise<Result<OrchestratorTask>>;
     searchSchedules({ scheduleNames, limit }: { scheduleNames: string[]; limit: number }): Promise<SchedulesReturn>;
-    getOutput({ retryKey, ownerKey }: { retryKey: string; ownerKey: string }): Promise<ExecuteReturn>;
+    getOutput({ retryKey, ownerKey }: { retryKey: string; ownerKey: string }): Promise<GetOutputReturn>;
 }
+
+const FunctionScheduleId = {
+    get: ({ environmentId, id }: { environmentId: number; id: number }): string => {
+        return `environment:${environmentId}:functioninstance:${id}`;
+    },
+    parse: (id: string): Result<{ environmentId: number; id: number }> => {
+        const parts = id.split(':');
+        if (
+            parts.length !== 4 ||
+            parts[0] !== 'environment' ||
+            isNaN(Number(parts[1])) ||
+            parts[2] !== 'functioninstance' ||
+            !parts[3] ||
+            isNaN(Number(parts[3]))
+        ) {
+            return Err(`Invalid function instance id: ${id}. expected format: environment:<environmentId>:functioninstance:<id>`);
+        }
+        return Ok({ environmentId: Number(parts[1]), id: Number(parts[3]) });
+    }
+};
 
 const ScheduleName = {
     get: ({ environmentId, syncId }: { environmentId: number; syncId: string }): string => {
@@ -93,18 +180,113 @@ export class Orchestrator {
 
     async searchSchedules(props: { syncId: string; environmentId: number }[]): Promise<Result<Map<string, OrchestratorSchedule>>> {
         const scheduleNames = props.map(({ syncId, environmentId }) => ScheduleName.get({ environmentId, syncId }));
-        const schedules = await this.client.searchSchedules({ scheduleNames, limit: scheduleNames.length });
-        if (schedules.isErr()) {
-            return Err(`Failed to get schedules: ${stringifyError(schedules.error)}`);
-        }
-        const scheduleMap = schedules.value.reduce((map, schedule) => {
-            const parsed = ScheduleName.parse(schedule.name);
-            if (parsed.isOk()) {
-                map.set(parsed.value.syncId, schedule);
+        const scheduleMap = new Map<string, OrchestratorSchedule>();
+        for (let i = 0; i < scheduleNames.length; i += maxScheduleNamesPerSearch) {
+            const batch = scheduleNames.slice(i, i + maxScheduleNamesPerSearch);
+            const schedules = await this.client.searchSchedules({ scheduleNames: batch, limit: batch.length });
+            if (schedules.isErr()) {
+                return Err(`Failed to get schedules: ${stringifyError(schedules.error)}`);
             }
-            return map;
-        }, new Map<string, OrchestratorSchedule>());
+            for (const schedule of schedules.value) {
+                const parsed = ScheduleName.parse(schedule.name);
+                if (parsed.isOk()) {
+                    scheduleMap.set(parsed.value.syncId, schedule);
+                }
+            }
+        }
         return Ok(scheduleMap);
+    }
+
+    async invokeFunction({
+        environment,
+        connection,
+        functionUuid,
+        trigger,
+        async,
+        retryMax,
+        maxConcurrency,
+        debounce,
+        logCtx
+    }: {
+        environment: DBEnvironment;
+        connection: ConnectionJobs;
+        functionUuid: string;
+        trigger: FunctionTrigger;
+        async: boolean;
+        retryMax: number;
+        maxConcurrency: number;
+        debounce?: CallerDebounce | undefined;
+        logCtx: LogContext;
+    }): Promise<Result<AsyncFunctionResponse | { data: JsonValue } | { debounced: DebouncedExecution }, NangoError>> {
+        try {
+            const groupKey = `function:environment:${environment.id}:connection:${connection.id}:function:${functionUuid}`;
+            const executionId = `${groupKey}:at:${new Date().toISOString()}:${uuid()}`;
+            const args = {
+                functionUuid,
+                connection: {
+                    id: connection.id,
+                    connection_id: connection.connection_id,
+                    provider_config_key: connection.provider_config_key,
+                    environment_id: connection.environment_id
+                },
+                activityLogId: logCtx.id,
+                trigger,
+                async
+            };
+
+            if (debounce && (async || retryMax > 0)) {
+                throw new NangoError('function_failure', { error: debounceNotSupportedMessage });
+            }
+            const props = { name: executionId, group: { key: groupKey, maxConcurrency }, ownerKey: getEnvironmentOwnerKey(environment.id) };
+            const res = debounce
+                ? await this.client.executeFunction({
+                      ...props,
+                      debounce: {
+                          key: `environment:${environment.id}:connection:${connection.id}:function:${functionUuid}:${debounce.key}`,
+                          ttlMs: debounce.ttlMs
+                      },
+                      args: { ...args, async: false }
+                  })
+                : await this.client.executeFunction({ ...props, retry: { count: 0, max: retryMax }, args });
+            const debounced = debouncedExecution(res, functionError);
+            if (debounced) {
+                return Ok({ debounced });
+            }
+            if (res.isErr()) {
+                if (async) {
+                    throw res.error;
+                }
+
+                throw functionError(res.error);
+            }
+
+            if (res.value.kind === 'scheduled') {
+                void logCtx.info('The function was successfully scheduled for asynchronous execution', {
+                    functionUuid,
+                    connection: connection.connection_id,
+                    integration: connection.provider_config_key
+                });
+                return Ok({
+                    id: res.value.retryKey,
+                    statusUrl: `/connections/${encodeURIComponent(connection.connection_id)}/functions/${functionUuid}/invocations/${res.value.retryKey}`
+                });
+            }
+
+            void logCtx.enrichOperation({
+                meta: { truncated_response: envs.NANGO_LOG_FUNCTION_OUTPUT ? JSON.stringify(res.value.output)?.slice(0, 100) : 'REDACTED' }
+            });
+
+            return Ok({ data: res.value.output });
+        } catch (err) {
+            let formattedError: NangoError;
+            if (err instanceof NangoError) {
+                formattedError = err;
+            } else {
+                formattedError = new NangoError('function_failure', { error: errorToObject(err) });
+            }
+
+            return Err(formattedError);
+        }
     }
 
     async triggerAction<T = unknown>({
@@ -115,6 +297,7 @@ export class Orchestrator {
         retryMax,
         async,
         maxConcurrency,
+        debounce,
         logCtx
     }: {
         accountId: number;
@@ -124,8 +307,9 @@ export class Orchestrator {
         retryMax: number;
         async: boolean;
         maxConcurrency: number;
+        debounce?: CallerDebounce | undefined;
         logCtx: LogContext;
-    }): Promise<Result<AsyncActionResponse | { data: T }, NangoError>> {
+    }): Promise<Result<AsyncActionResponse | { data: T } | { debounced: DebouncedExecution }, NangoError>> {
         const activeSpan = tracer.scope().active();
         const spanTags = {
             'account.id': accountId,
@@ -147,7 +331,8 @@ export class Orchestrator {
             }
             let parsedInput: JsonValue = null;
             try {
-                parsedInput = input ? JSON.parse(JSON.stringify(input)) : null;
+                // Only an absent input is null. A truthiness check here turned false, 0 and "" into null.
+                parsedInput = input === undefined ? null : JSON.parse(JSON.stringify(input));
             } catch (err) {
                 const errorMsg = `Execute: Failed to parse input '${JSON.stringify(input)}': ${stringifyError(err)}`;
                 const error = new NangoError('action_failure', { error: errorMsg });
@@ -168,12 +353,16 @@ export class Orchestrator {
                 async
             };
 
+            if (debounce && (async || retryMax > 0)) {
+                throw new NangoError('action_failure', { error: debounceNotSupportedMessage });
+            }
+
             if (async) {
                 const res = await this.client.executeActionAsync({
                     name: executionId,
                     group: { key: groupKey, maxConcurrency: 1 }, // async actions runs sequentially per environment
                     retry: { count: 0, max: retryMax },
-                    ownerKey: `environment:${connection.environment_id}`,
+                    ownerKey: getEnvironmentOwnerKey(connection.environment_id),
                     args
                 });
                 if (res.isErr()) {
@@ -188,32 +377,33 @@ export class Orchestrator {
                 return Ok({ id: retryKey, statusUrl: `/action/${retryKey}` });
             }
 
-            const actionResult = await this.client.executeAction({
-                name: executionId,
-                group: { key: groupKey, maxConcurrency },
-                ownerKey: getActionOwnerKey(connection.environment_id),
-                args
-            });
+            const props = { name: executionId, group: { key: groupKey, maxConcurrency }, ownerKey: getEnvironmentOwnerKey(connection.environment_id) };
+            const actionResult = debounce
+                ? await this.client.executeAction({
+                      ...props,
+                      debounce: {
+                          key: `environment:${connection.environment_id}:connection:${connection.id}:action:${actionName}:${debounce.key}`,
+                          ttlMs: debounce.ttlMs
+                      },
+                      args: { ...args, async: false }
+                  })
+                : await this.client.executeAction({ ...props, args });
+            const debounced = debouncedExecution(actionResult, actionError);
+            if (debounced) {
+                return Ok({ debounced });
+            }
 
-            const res = actionResult.mapError((err) => {
-                return (
-                    deserializeNangoError(err.payload) ||
-                    new NangoError('action_script_failure', {
-                        error: err.message,
-                        ...(err.payload ? { payload: err.payload } : {})
-                    })
-                );
-            });
+            const res = actionResult.mapError(actionError);
 
             if (res.isErr()) {
                 throw res.error;
             }
 
             void logCtx.enrichOperation({
-                meta: { truncated_response: JSON.stringify(res.value)?.slice(0, 100) }
+                meta: { truncated_response: envs.NANGO_LOG_FUNCTION_OUTPUT ? JSON.stringify(res.value.output)?.slice(0, 100) : 'REDACTED' }
             });
 
-            return Ok({ data: res.value as T });
+            return Ok({ data: res.value.output as T });
         } catch (err) {
             let formattedError: NangoError;
             if (err instanceof NangoError) {
@@ -286,6 +476,21 @@ export class Orchestrator {
                 group: { key: groupKey, maxConcurrency },
                 args
             });
+
+            if (webhookResult.isErr() && webhookResult.error.name === 'rate_limit_exceeded') {
+                const error = new NangoError('webhook_rate_limit_exceeded', { rateLimit: webhookResult.error.payload });
+                void logCtx.error('The webhook was not executed: this environment reached its webhook dispatch rate limit', {
+                    action: webhookName,
+                    connection: connection.connection_id,
+                    integration: connection.provider_config_key,
+                    rateLimit: webhookResult.error.payload
+                });
+                await logCtx.enrichOperation({ error });
+                await logCtx.failed();
+                span.setTag('error', error);
+                return Err(error);
+            }
+
             const res = webhookResult.mapError((err) => {
                 return (
                     deserializeNangoError(err.payload) ||
@@ -452,15 +657,23 @@ export class Orchestrator {
         }
     }
 
-    async getActionOutput(props: { retryKey: string; environmentId: number }): Promise<Result<JsonValue, NangoError>> {
+    async getOutput({
+        retryKey,
+        environmentId,
+        errorType
+    }: {
+        retryKey: string;
+        environmentId: number;
+        errorType: 'action_script_failure' | 'function_execution_failure';
+    }): Promise<Result<TaskOutput, NangoError>> {
         const res = await this.client.getOutput({
-            retryKey: props.retryKey,
-            ownerKey: getActionOwnerKey(props.environmentId)
+            retryKey,
+            ownerKey: getEnvironmentOwnerKey(environmentId)
         });
         if (res.isErr()) {
             return Err(
                 deserializeNangoError(res.error.payload) ||
-                    new NangoError('action_script_failure', {
+                    new NangoError(errorType, {
                         error: res.error.message,
                         ...(res.error.payload ? { payload: res.error.payload } : {})
                     })
@@ -637,8 +850,17 @@ export class Orchestrator {
         return res;
     }
 
-    async unpauseSync({ syncId, environmentId }: { syncId: string; environmentId: number }): Promise<Result<void>> {
-        const res = await this.client.unpauseSync({ scheduleName: `environment:${environmentId}:sync:${syncId}` });
+    async unpauseSync({
+        syncId,
+        environmentId,
+        preserveIfPaused
+    }: {
+        syncId: string;
+        environmentId: number;
+        /** Leave the sync paused instead of resuming it if it's currently paused. Defaults to false (always resume). */
+        preserveIfPaused?: boolean;
+    }): Promise<Result<void>> {
+        const res = await this.client.unpauseSync({ scheduleName: `environment:${environmentId}:sync:${syncId}`, preserveIfPaused });
         if (res.isErr()) {
             errorManager.report(res.error, {
                 source: ErrorSourceEnum.PLATFORM,
@@ -784,6 +1006,73 @@ export class Orchestrator {
         }
     }
 
+    async scheduleFunctions(
+        functions: {
+            environmentId: number;
+            instance: DBFunctionInstance;
+            functionUuid: string;
+            connection: Pick<DBConnection, 'id' | 'connection_id' | 'provider_config_key' | 'environment_id'>;
+            frequencyFallback: string;
+        }[]
+    ): Promise<Result<void>> {
+        try {
+            const schedules: RecurringProps[] = [];
+            for (const { instance, functionUuid, connection, environmentId, frequencyFallback } of functions) {
+                const frequencyMs = this.getFrequencyMs(instance.frequency || frequencyFallback);
+                if (frequencyMs.isErr()) {
+                    return Err(frequencyMs.error);
+                }
+                schedules.push({
+                    name: FunctionScheduleId.get({ environmentId, id: instance.id }),
+                    state: 'STARTED',
+                    frequencyMs: frequencyMs.value,
+                    group: {
+                        key: `function:scheduled:environment:${environmentId}`,
+                        maxConcurrency: 0
+                    },
+                    retry: { max: 0 },
+                    timeoutSettingsInSecs: {
+                        createdToStarted: 60 * 60, // 1 hour
+                        startedToCompleted: 60 * 60 * 24, // 1 day
+                        heartbeat: 5 * 60 // 5 minutes
+                    },
+                    startsAt: new Date(),
+                    args: {
+                        type: 'function',
+                        functionUuid,
+                        connection: {
+                            id: connection.id,
+                            connection_id: connection.connection_id,
+                            provider_config_key: connection.provider_config_key,
+                            environment_id: connection.environment_id
+                        },
+                        variant: instance.variant,
+                        trigger: {
+                            kind: 'schedule',
+                            input: null,
+                            connection: { connectionId: connection.connection_id, integrationId: connection.provider_config_key }
+                        },
+                        async: true
+                    }
+                });
+            }
+            for (let offset = 0; offset < schedules.length; offset += 1000) {
+                const result = await this.client.recurring(schedules.slice(offset, offset + 1000));
+                if (result.isErr()) {
+                    return Err(new Error('Failed to schedule functions', { cause: result.error }));
+                }
+            }
+        } catch (err) {
+            return Err(new Error('Failed to schedule functions', { cause: err }));
+        }
+        return Ok(undefined);
+    }
+
+    async deleteFunctionSchedules({ environmentId, instanceIds }: { environmentId: number; instanceIds: number[] }): Promise<Result<void>> {
+        const result = await this.client.deleteSchedules({ scheduleNames: instanceIds.map((id) => FunctionScheduleId.get({ environmentId, id })) });
+        return result.isErr() ? Err(new Error('Failed to delete function schedules', { cause: result.error })) : Ok(undefined);
+    }
+
     private getFrequencyMs(runs: string): Result<number> {
         const res = getFrequencyMs(runs);
 
@@ -791,7 +1080,7 @@ export class Orchestrator {
             return Err(new NangoError('sync_interval_invalid'));
         }
 
-        if (res.value < ms('30s')) {
+        if (res.value < MIN_SYNC_FREQUENCY_MS) {
             const error = new NangoError('sync_interval_too_short');
             return Err(error);
         }
@@ -800,6 +1089,6 @@ export class Orchestrator {
     }
 }
 
-function getActionOwnerKey(environmentId: number): string {
+function getEnvironmentOwnerKey(environmentId: number): string {
     return `environment:${environmentId}`;
 }

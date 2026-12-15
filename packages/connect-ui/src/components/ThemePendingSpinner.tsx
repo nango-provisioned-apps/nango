@@ -1,0 +1,26 @@
+import { useEffect, useState } from 'react';
+
+import { Spinner } from '@nangohq/design-system';
+
+// Long enough that a fast connect session paints the dialog with no spinner in between.
+const SPINNER_DELAY_MS = 250;
+
+export const ThemePendingSpinner: React.FC = () => {
+    const [showSpinner, setShowSpinner] = useState(false);
+
+    useEffect(() => {
+        const timeout = setTimeout(() => setShowSpinner(true), SPINNER_DELAY_MS);
+        return () => clearTimeout(timeout);
+    }, []);
+
+    if (!showSpinner) {
+        return null;
+    }
+
+    return (
+        // The dialog's own loading view announces the load; a status role here would announce it twice.
+        <div aria-hidden="true" className="absolute inset-0 flex items-center justify-center pointer-events-none text-icon-secondary">
+            <Spinner size="2xl" />
+        </div>
+    );
+};

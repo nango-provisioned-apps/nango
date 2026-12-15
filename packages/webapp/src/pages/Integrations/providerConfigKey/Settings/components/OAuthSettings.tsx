@@ -1,13 +1,11 @@
 import { AlertTriangle } from 'lucide-react';
 import { useState } from 'react';
 
-import { permissions } from '@nangohq/authz';
-import { FieldLabel, InputGroup, InputGroupAddon, InputGroupInput } from '@nangohq/design-system';
+import { Alert, AlertDescription } from '@nangohq/design-system';
 
+import { CopyInput } from '@/components/patterns/CopyInput';
 import { EditableInput } from '@/components/patterns/EditableInput';
 import { ScopesInput } from '@/components/patterns/ScopesInput';
-import { Alert, AlertDescription } from '@/components/ui/Alert';
-import { CopyButton } from '@/components/ui/CopyButton';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import { usePatchIntegration } from '@/hooks/useIntegration';
 import { usePermissions } from '@/hooks/usePermissions';
@@ -15,7 +13,7 @@ import { useToast } from '@/hooks/useToast';
 import { NangoProvidedInput } from '@/pages/Integrations/components/NangoProvidedInput';
 import { validateNotEmpty } from '@/pages/Integrations/utils';
 import { useStore } from '@/store';
-import { defaultCallback } from '@/utils/cloud';
+import { SettingsField } from './SettingsLayout';
 
 import type { ApiEnvironment, GetIntegration, PatchIntegration } from '@nangohq/types';
 
@@ -28,12 +26,12 @@ export const OAuthSettings: React.FC<{ data: GetIntegration['Success']['data']; 
     const { confirm, DialogComponent } = useConfirmDialog();
 
     const { can } = usePermissions();
-    const canEdit = !environment.is_production || can(permissions.canWriteProdIntegrations);
+    const canEdit = can('environment:integrations:update', environment);
 
     const { mutateAsync: patchIntegration } = usePatchIntegration(env, integration.unique_key);
     const [isEditingClientId, setIsEditingClientId] = useState(false);
 
-    const callbackUrl = environment.callback_url || defaultCallback();
+    const callbackUrl = environment.callback_url;
     const hasExistingClientId = Boolean(integration.oauth_client_id);
     const isSharedCredentials = Boolean(integration.shared_credentials_id);
 
@@ -95,21 +93,12 @@ export const OAuthSettings: React.FC<{ data: GetIntegration['Success']['data']; 
     };
 
     return (
-        <div className="flex flex-col gap-10">
-            {/* Callback URL */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="callback_url">Callback URL</FieldLabel>
-                <InputGroup>
-                    <InputGroupInput disabled value={callbackUrl} />
-                    <InputGroupAddon align="inline-end">
-                        <CopyButton text={callbackUrl} />
-                    </InputGroupAddon>
-                </InputGroup>
-            </div>
+        <div className="flex flex-col gap-6">
+            <SettingsField label="Callback URL" htmlFor="callback_url">
+                <CopyInput id="callback_url" value={callbackUrl} copyLabel="Copy callback URL" />
+            </SettingsField>
 
-            {/* Client ID */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="client_id">Client ID</FieldLabel>
+            <SettingsField label="Client ID" htmlFor="client_id">
                 {isSharedCredentials ? (
                     <NangoProvidedInput fakeValueSize={24} />
                 ) : (
@@ -133,29 +122,28 @@ export const OAuthSettings: React.FC<{ data: GetIntegration['Success']['data']; 
                         )}
                     </>
                 )}
-            </div>
+            </SettingsField>
 
-            {/* Client Secret */}
-            <div className="flex flex-col gap-2">
-                <FieldLabel htmlFor="client_secret">Client Secret</FieldLabel>
-                {isSharedCredentials ? (
-                    <NangoProvidedInput fakeValueSize={48} />
-                ) : (
-                    <EditableInput
-                        secret
-                        initialValue={integration.oauth_client_secret || ''}
-                        onSave={(value) => onSave({ clientSecret: value })}
-                        validate={validateNotEmpty}
-                        canEdit={canEdit}
-                        canRead={canEdit}
-                    />
-                )}
-            </div>
+            {/* Public OAuth 2.0 clients authenticate with the client ID alone */}
+            {!(template.auth_mode === 'OAUTH2' && template.token_request_auth_method === 'none') && (
+                <SettingsField label="Client secret" htmlFor="client_secret">
+                    {isSharedCredentials ? (
+                        <NangoProvidedInput fakeValueSize={48} />
+                    ) : (
+                        <EditableInput
+                            secret
+                            initialValue={integration.oauth_client_secret || ''}
+                            onSave={(value) => onSave({ clientSecret: value })}
+                            validate={validateNotEmpty}
+                            canEdit={canEdit}
+                            canRead={canEdit}
+                        />
+                    )}
+                </SettingsField>
+            )}
 
-            {/* Scopes */}
             {template.auth_mode !== 'TBA' && template.installation !== 'outbound' && (
-                <div className="flex flex-col gap-2">
-                    <FieldLabel htmlFor="scopes">Scopes</FieldLabel>
+                <SettingsField label="Scopes" htmlFor="scopes">
                     <ScopesInput
                         scopesString={integration.oauth_scopes || ''}
                         onChange={handleScopesChange}
@@ -164,10 +152,9 @@ export const OAuthSettings: React.FC<{ data: GetIntegration['Success']['data']; 
                         availableScopes={template.available_scopes}
                         showAvailableScopesDropdown={true}
                     />
-                </div>
+                </SettingsField>
             )}
 
-            {/* Confirmation Dialog */}
             {DialogComponent}
         </div>
     );

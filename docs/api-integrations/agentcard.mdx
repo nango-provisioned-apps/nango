@@ -36,7 +36,7 @@ Connect to Agentcard with Nango and see data flow in 2 minutes. The Agentcard AP
         ```typescript
         import { Nango } from '@nangohq/node';
 
-        const nango = new Nango({ secretKey: '<NANGO-API-KEY>' });
+        const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
         const res = await nango.get({
             endpoint: '/api/v2',
@@ -48,15 +48,15 @@ Connect to Agentcard with Nango and see data flow in 2 minutes. The Agentcard AP
         ```
         </Tab>
     </Tabs>
-    Or fetch credentials with the [Node SDK](/reference/sdks/node#get-a-connection-with-credentials) or [API](/reference/api/connection/get).
+    Or fetch credentials with the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
     You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
 
     <Step title="Implement Nango in your app" id="implement-nango">
-        Follow our [Auth implementation guide](/guides/auth/auth-guide) to integrate Nango in your app.
+        Follow our [Auth implementation guide](/guides/auth/overview) to integrate Nango in your app.
 
-        To obtain your own production credentials, follow the setup guide linked below.
+        To obtain your own credentials, follow the setup guide linked below.
     </Step>
 </Steps>
 

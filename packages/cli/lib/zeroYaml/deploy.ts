@@ -1,48 +1,83 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
 import chalk from 'chalk';
 import columnify from 'columnify';
 import promptly from 'promptly';
+import * as z from 'zod';
 
-import { getCliHeaders, isCI, parseSecretKey, printDebug, resolveHostport } from '../utils.js';
+import { cliFetch } from '../tls.js';
+import { getCliHeaders, parseSecretKey, printDebug, resolveHostport } from '../utils.js';
 import { Err, Ok } from '../utils/result.js';
 import { Spinner } from '../utils/spinner.js';
 import { NANGO_VERSION } from '../version.js';
 import { parseIntegrationDefinitions } from './definitions.js';
+import { createFunctionsBundle, loadScriptFiles, resolveDeploySource } from './functions.js';
+import { resolveEntryPoint } from './project-path.js';
 import { ReadableError } from './utils.js';
 
 import type { DeployOptions } from '../types.js';
+import type { ParsedIntegrationDefinitions } from './definitions.js';
+import type { FunctionsBundle } from './functions.js';
 import type {
+    ApiError,
     CLIDeployFlowConfig,
+    FunctionReconciliationScope,
     NangoConfigMetadata,
     NangoYamlParsed,
     OnEventScriptsByProvider,
     OnEventType,
     PostDeploy,
     PostDeployConfirmation,
+    PostFunctionDeploymentBundle,
+    PostFunctionDeploymentBundlePreview,
     Result,
-    ScriptDifferences,
-    ScriptFileType
+    ScriptDifferences
 } from '@nangohq/types';
 
-type Package = Pick<PostDeployConfirmation['Body'], 'flowConfigs' | 'onEventScriptsByProvider' | 'deployMode'>;
+type LegacyPackage = Pick<PostDeployConfirmation['Body'], 'flowConfigs' | 'onEventScriptsByProvider' | 'reconciliationScope'>;
+type Deployment = { kind: 'legacy'; package: LegacyPackage } | { kind: 'functions'; bundle: FunctionsBundle };
+type DeploymentPlan = Deployment[];
+type DeploymentConfirmation =
+    | { kind: 'legacy'; value: ScriptDifferences; deployment: Extract<Deployment, { kind: 'legacy' }> }
+    | { kind: 'functions'; value: PostFunctionDeploymentBundlePreview['Success']; deployment: Extract<Deployment, { kind: 'functions' }> };
+type DeploymentResult = {
+    deployed: { integrationId: string; name: string; version?: string | undefined }[];
+    deleted: { integrationId: string; name: string }[];
+};
+type DeploymentSelection =
+    | { kind: 'legacy'; integrationId?: string | undefined; syncName?: string | undefined; actionName?: string | undefined }
+    | { kind: 'functions'; reconciliationScope: FunctionReconciliationScope };
 
 export async function deploy({
     fullPath,
     options,
     environmentName,
-    interactive = true
+    file,
+    interactive
 }: {
     fullPath: string;
     options: DeployOptions;
     environmentName: string;
-    interactive?: boolean;
+    interactive: boolean;
+    file?: string | undefined;
 }): Promise<Result<boolean>> {
     const { env, version, debug } = options;
     const spinnerFactory = new Spinner({ interactive });
 
-    let pkg: Package;
+    if (options.sync && options.action) {
+        console.log(chalk.red('The --sync and --action options cannot be used together.'));
+        return Err('invalid_options');
+    }
+
+    const validArguments = validateDeployArguments({ environment: environmentName, file, options });
+    if (validArguments.isErr()) {
+        console.log(chalk.red(validArguments.error.message));
+        return Err(validArguments.error);
+    }
+    if (options.sync || options.action) {
+        console.log(chalk.yellow('--sync and --action are deprecated. Use `nango deploy <environment> <file>` to deploy a single script.'));
+    }
+
+    const deploySource = resolveDeploySource();
+    const plan: DeploymentPlan = [];
     const spinnerPackage = spinnerFactory.start('Packaging');
     try {
         const def = await parseIntegrationDefinitions({ fullPath, debug });
@@ -52,28 +87,58 @@ export async function deploy({
             console.log(def.error instanceof ReadableError ? def.error.toText() : chalk.red(def.error.message));
             return Err(def.error);
         }
-
-        const postData = await createDeployConfirmationPackage({
-            parsed: def.value,
-            fullPath,
-            debug,
-            version,
-            optionalIntegrationId: options.integration,
-            optionalSyncName: options.sync,
-            optionalActionName: options.action
-        });
-        if (postData.isErr()) {
+        const selections =
+            file !== undefined ? planFileDeployment({ fullPath, file, parsed: def.value }).map((selection) => [selection]) : Ok(planDeployment({ options }));
+        if (selections.isErr()) {
             spinnerPackage.fail();
-            console.log(chalk.red(postData.error.message));
+            console.log(chalk.red(selections.error.message));
             return Err('no_data');
         }
 
-        pkg = postData.value;
+        for (const selection of selections.value) {
+            if (selection.kind === 'legacy') {
+                const postData = await createLegacyPackage({
+                    parsed: def.value,
+                    fullPath,
+                    debug,
+                    version,
+                    reconciliationScope: selection.integrationId ? { kind: 'integration', integrationId: selection.integrationId } : { kind: 'environment' },
+                    optionalSyncName: selection.syncName,
+                    optionalActionName: selection.actionName
+                });
+                if (postData.isErr()) {
+                    spinnerPackage.fail();
+                    console.log(chalk.red(postData.error.message));
+                    return Err('no_data');
+                }
+                for (const legacyPackage of postData.value) {
+                    plan.push({ kind: 'legacy', package: legacyPackage });
+                }
+            } else {
+                const bundle = await createFunctionsBundle({
+                    fullPath,
+                    functionConfigs: def.value.functions,
+                    reconciliationScope: selection.reconciliationScope,
+                    source: deploySource
+                });
+                if (bundle.isErr()) {
+                    spinnerPackage.fail();
+                    console.log(chalk.red(bundle.error.message));
+                    return Err('no_data');
+                }
+                plan.push({ kind: 'functions', bundle: bundle.value });
+            }
+        }
+
         spinnerPackage.succeed();
     } catch (err) {
         spinnerPackage.fail();
         console.error(chalk.red('Unknown error'), err);
         return Err('failed');
+    }
+
+    if (version && plan.some((deployment) => deployment.kind === 'functions' && deployment.bundle.functions.length > 0)) {
+        console.log(chalk.yellow('The --version option only applies to syncs/actions; it has no effect on functions.'));
     }
 
     // Get the private key before reaching the API
@@ -86,53 +151,203 @@ export async function deploy({
 
     // Check remote state
     const spinnerState = spinnerFactory.start(`Acquiring remote state ${chalk.gray(`(${new URL(hostport).origin})`)}`);
-    let confirmation: ScriptDifferences;
+    const confirmations: DeploymentConfirmation[] = [];
     try {
-        const confirmationRes = await postConfirmation({
-            hostport,
-            body: { ...pkg, reconcile: false, debug, sdkVersion }
-        });
-        if (confirmationRes.isErr()) {
-            spinnerState.fail();
-            console.log(chalk.red(confirmationRes.error.message));
-            return Err(confirmationRes.error);
+        const confirmationResults = await Promise.all(plan.map((deployment) => previewDeployment({ deployment, hostport, debug, sdkVersion })));
+        for (const confirmationRes of confirmationResults) {
+            if (confirmationRes.isErr()) {
+                spinnerState.fail();
+                console.log(chalk.red(confirmationRes.error.message));
+                return Err(confirmationRes.error);
+            }
+            confirmations.push(confirmationRes.value);
         }
-
-        confirmation = confirmationRes.value;
         spinnerState.succeed();
     } catch {
         spinnerState.fail();
         return Err('failed');
     }
 
-    const deploySource = resolveDeploySource();
     const autoconfirm = process.env['NANGO_DEPLOY_AUTO_CONFIRM'] === 'true' || options.autoConfirm;
-    const confirmed = await handleConfirmation({ autoconfirm, allowDestructive: options.allowDestructive || false, confirmation });
+    const confirmed = await handleConfirmation({
+        autoconfirm,
+        allowDestructive: options.allowDestructive || false,
+        confirmations,
+        interactive
+    });
     if (confirmed.isErr()) {
         return Err('not_confirmed');
     }
 
     console.log('');
     // Actual deploy
-    const total = pkg.flowConfigs.length + (pkg.onEventScriptsByProvider?.reduce((v, t) => v + t.scripts.length, 0) || 0);
-    const spinnerDeploy = spinnerFactory.start(`Deploying ${total} functions`);
-    try {
-        const deployRes = await postDeploy({
-            hostport,
-            body: { ...pkg, reconcile: true, debug, nangoYamlBody, sdkVersion, source: deploySource }
-        });
+    const pendingConfirmations = confirmations.filter((confirmation) => !isNoop(confirmation));
+    const total = pendingConfirmations.reduce((count, { deployment }) => count + countFunctions(deployment), 0);
+    const spinnerDeploy = spinnerFactory.start(total > 0 ? `Deploying ${total} functions` : 'Deploying');
+    const results: DeploymentResult[] = [];
+    // Deployments are intentionally not atomic: completed ones are not rolled back on failure.
+    for (const [failedIndex, confirmation] of pendingConfirmations.entries()) {
+        const deployRes = await executeDeployment({ confirmation, hostport, debug, nangoYamlBody, sdkVersion, source: deploySource });
         if (deployRes.isErr()) {
             spinnerDeploy.fail();
+            printDeploymentMessage(results);
             console.log(chalk.red(deployRes.error.message));
+            console.log(chalk.red(failedIndex > 0 ? 'Deployment partially completed.' : 'Deployment failed.'));
+            for (const [index, { kind }] of pendingConfirmations.entries()) {
+                const status = index < failedIndex ? 'completed' : index === failedIndex ? 'failed' : 'not attempted';
+                console.log(`- ${kind === 'legacy' ? 'Syncs/actions/on-events' : 'Functions'}: ${status}`);
+            }
+            console.log(chalk.yellow('The failed request may have applied changes. Check remote state before retrying.'));
             return Err('failed_to_deploy');
         }
+        results.push(deployRes.value);
+    }
+    spinnerDeploy.succeed('Deployed');
+    if (results.every((result) => result.deployed.length + result.deleted.length === 0)) {
+        console.log(chalk.gray('No changes were deployed.'));
+    } else {
+        printDeploymentMessage(results);
+    }
+    return Ok(true);
+}
 
-        spinnerDeploy.succeed('Deployed');
-        console.log(chalk.green(deployRes.value));
-        return Ok(true);
-    } catch {
-        spinnerDeploy.fail();
-        return Err('failed');
+function countFunctions(deployment: Deployment): number {
+    if (deployment.kind === 'legacy') {
+        const onEventScriptsCount = deployment.package.onEventScriptsByProvider?.reduce((count, { scripts }) => count + scripts.length, 0) || 0;
+        return deployment.package.flowConfigs.length + onEventScriptsCount;
+    }
+    return deployment.bundle.functions.length;
+}
+
+function isNoop(confirmation: DeploymentConfirmation): boolean {
+    if (countFunctions(confirmation.deployment) > 0) {
+        return false;
+    }
+    if (confirmation.kind === 'legacy') {
+        const { deletedSyncs, deletedActions, deletedOnEventScripts } = confirmation.value;
+        return deletedSyncs.length + deletedActions.length + deletedOnEventScripts.length === 0;
+    }
+    return confirmation.value.deleted.length === 0;
+}
+
+async function previewDeployment({
+    deployment,
+    hostport,
+    debug,
+    sdkVersion
+}: {
+    deployment: Deployment;
+    hostport: string;
+    debug: boolean;
+    sdkVersion: string;
+}): Promise<Result<DeploymentConfirmation>> {
+    if (deployment.kind === 'legacy') {
+        const result = await postLegacyConfirmation({ hostport, body: { ...deployment.package, reconcile: false, debug, sdkVersion } });
+        return result.map((value): DeploymentConfirmation => ({ kind: 'legacy', value, deployment }));
+    }
+    const result = await previewFunctionsDeployment({ hostport, body: deployment.bundle });
+    return result.map((value): DeploymentConfirmation => ({ kind: 'functions', value, deployment }));
+}
+
+async function executeDeployment({
+    confirmation,
+    hostport,
+    debug,
+    nangoYamlBody,
+    sdkVersion,
+    source
+}: {
+    confirmation: DeploymentConfirmation;
+    hostport: string;
+    debug: boolean;
+    nangoYamlBody: string;
+    sdkVersion: string;
+    source: 'standalone' | 'repo';
+}): Promise<Result<DeploymentResult>> {
+    try {
+        if (confirmation.kind === 'legacy') {
+            const { deployment, value } = confirmation;
+            const result = await postLegacyDeploy({ hostport, body: { ...deployment.package, reconcile: true, debug, nangoYamlBody, sdkVersion, source } });
+            return result.map((deployed) => ({
+                deployed: deployed.map(({ providerConfigKey, name, version }) => ({ integrationId: providerConfigKey, name, version })),
+                // The legacy API only returns deployed entries.
+                // Getting deleted entries from the confirmation response instead.
+                deleted: [...value.deletedSyncs, ...value.deletedActions, ...value.deletedOnEventScripts].map(({ providerConfigKey, name }) => ({
+                    integrationId: providerConfigKey,
+                    name
+                }))
+            }));
+        }
+        const result = await deployFunctions({ hostport, body: confirmation.deployment.bundle });
+        return result.map((value) => ({ deployed: [...value.created, ...value.updated], deleted: value.deleted }));
+    } catch (err) {
+        return Err(new Error(`Unexpected deploy response:\n${err instanceof Error ? err.message : String(err)}`));
+    }
+}
+
+function planDeployment({ options }: { options: DeployOptions }): DeploymentSelection[] {
+    const { integration: integrationId, sync: syncName, action: actionName } = options;
+    if (syncName || actionName) {
+        return [{ kind: 'legacy', integrationId, syncName, actionName }];
+    }
+
+    // Reconcile both families even when their last local script was removed.
+    return [
+        { kind: 'legacy', integrationId },
+        { kind: 'functions', reconciliationScope: integrationId ? { kind: 'integration', integrationId } : { kind: 'environment' } }
+    ];
+}
+
+const environmentNameSchema = z
+    .string()
+    .regex(/^[a-z0-9_-]+$/)
+    .max(255);
+
+export function validateDeployArguments({
+    environment,
+    file,
+    options
+}: {
+    environment: string;
+    file?: string | undefined;
+    options: DeployOptions;
+}): Result<void> {
+    if (!environmentNameSchema.safeParse(environment).success) {
+        return Err(new Error(`'${environment}' is not a valid environment name. Usage: nango deploy <environment> [file]`));
+    }
+    if (file === undefined) {
+        return Ok(undefined);
+    }
+    if (file.trim() === '') {
+        return Err(new Error('The file argument is empty.'));
+    }
+    if (options.sync || options.action || options.integration) {
+        return Err(new Error('A file cannot be combined with --sync, --action or --integration.'));
+    }
+    return Ok(undefined);
+}
+
+function planFileDeployment({ fullPath, file, parsed }: { fullPath: string; file: string; parsed: ParsedIntegrationDefinitions }): Result<DeploymentSelection> {
+    const resolved = resolveEntryPoint({ fullPath, file, entryPoints: parsed.entryPoints });
+    if (resolved.isErr()) {
+        return Err(resolved.error);
+    }
+
+    const entryPoint = resolved.value;
+    const { integrationId, name } = entryPoint;
+    switch (entryPoint.type) {
+        case 'function':
+            return Ok({ kind: 'functions', reconciliationScope: { kind: 'function', integrationId, name } });
+        case 'sync':
+            return Ok({ kind: 'legacy', integrationId, syncName: name });
+        case 'action':
+            return Ok({ kind: 'legacy', integrationId, actionName: name });
+        case 'on-event':
+            return Err(
+                new Error(
+                    `'${file}' is an on-event script and can't be deployed on its own. Use \`nango deploy <environment> --integration ${integrationId}\` or deploy the whole project.`
+                )
+            );
     }
 }
 
@@ -141,12 +356,12 @@ export async function deploy({
  * while also loading the content of the related script files.
  * It also supports filtering by integration, sync or action name for single deploys.
  */
-async function createDeployConfirmationPackage({
+async function createLegacyPackage({
     parsed,
     fullPath,
     debug,
     version = '',
-    optionalIntegrationId,
+    reconciliationScope,
     optionalSyncName,
     optionalActionName
 }: {
@@ -154,21 +369,21 @@ async function createDeployConfirmationPackage({
     fullPath: string;
     debug: boolean;
     version?: string | undefined;
-    optionalIntegrationId?: string | undefined;
+    reconciliationScope: FunctionReconciliationScope;
     optionalSyncName?: string | undefined;
     optionalActionName?: string | undefined;
-}): Promise<Result<Package>> {
+}): Promise<Result<LegacyPackage[]>> {
     printDebug('Packaging', debug);
 
+    const isSingleScript = Boolean(optionalSyncName || optionalActionName);
     const postData: CLIDeployFlowConfig[] = [];
-    const onEventScriptsByProvider: OnEventScriptsByProvider[] | undefined = optionalActionName || optionalSyncName ? undefined : []; // only load on-event scripts if we're not deploying a single sync or action
-    const hasSingleScript = Boolean(optionalSyncName || optionalActionName);
-    const deployMode: 'all' | 'single' | 'integration' = hasSingleScript ? 'single' : optionalIntegrationId ? 'integration' : 'all';
+    const onEventScriptsByProvider: OnEventScriptsByProvider[] | undefined = isSingleScript ? undefined : []; // only load on-event scripts if we're not deploying a single sync or action
+    const integrationId = reconciliationScope.kind === 'integration' ? reconciliationScope.integrationId : undefined;
 
     for (const integration of parsed.integrations) {
         const { providerConfigKey, onEventScripts } = integration;
 
-        if (optionalIntegrationId && integration.providerConfigKey !== optionalIntegrationId) {
+        if (integrationId && integration.providerConfigKey !== integrationId) {
             continue;
         }
 
@@ -272,99 +487,26 @@ async function createDeployConfirmationPackage({
         }
     }
 
-    if (postData.length <= 0) {
-        return Err(new Error('No functions to deploy'));
+    if (isSingleScript && postData.length === 0) {
+        return Err(new Error('No syncs or actions to deploy'));
     }
 
-    return Ok({
-        flowConfigs: postData,
-        onEventScriptsByProvider,
-        deployMode
-    });
-}
-
-/**
- * Load source and bundled files
- */
-async function loadScriptFiles({
-    fullPath,
-    scriptName,
-    providerConfigKey,
-    type
-}: {
-    fullPath: string;
-    scriptName: string;
-    providerConfigKey: string;
-    type: ScriptFileType;
-}): Promise<{ js: string; ts: string } | null> {
-    const js = await loadScriptJsFile({ fullPath, scriptName, providerConfigKey, type });
-    if (!js) {
-        return null;
+    if (isSingleScript) {
+        return Ok(
+            postData.map((flow) => ({
+                flowConfigs: [flow],
+                reconciliationScope: { kind: 'function', integrationId: flow.providerConfigKey, name: flow.syncName }
+            }))
+        );
     }
 
-    const ts = await loadScriptTsFile({ fullPath, scriptName, providerConfigKey, type });
-    if (!ts) {
-        return null;
-    }
-
-    return { js, ts };
-}
-
-/**
- * Load bundled file
- */
-async function loadScriptJsFile({
-    scriptName,
-    providerConfigKey,
-    fullPath,
-    type
-}: {
-    scriptName: string;
-    type: ScriptFileType;
-    providerConfigKey: string;
-    fullPath: string;
-}): Promise<string | null> {
-    const filePath = path.join(fullPath, 'build', `${providerConfigKey}_${type}_${scriptName}.cjs`);
-
-    try {
-        const content = await fs.promises.readFile(filePath, 'utf8');
-        return content;
-    } catch (err) {
-        console.error(chalk.red(`Error loading file ${filePath}`), err instanceof Error ? err.message : err);
-        return null;
-    }
-}
-
-/**
- * Load main source file
- * nb: this is a legacy thing but it should bundle every import too otherwise it's useless
- */
-async function loadScriptTsFile({
-    fullPath,
-    scriptName,
-    providerConfigKey,
-    type
-}: {
-    fullPath: string;
-    scriptName: string;
-    providerConfigKey: string;
-    type: ScriptFileType;
-}): Promise<string | null> {
-    const filePath = path.join(fullPath, providerConfigKey, type, `${scriptName}.ts`);
-
-    try {
-        const content = await fs.promises.readFile(filePath, 'utf8');
-        return content;
-    } catch (err) {
-        console.error(chalk.red(`Error loading file ${filePath}`), err instanceof Error ? err.message : err);
-        return null;
-    }
+    return Ok([{ flowConfigs: postData, onEventScriptsByProvider, reconciliationScope }]);
 }
 
 /**
  * Call Nango api to get the state of the deploy
  */
-async function postConfirmation({
+async function postLegacyConfirmation({
     hostport,
     body
 }: {
@@ -374,7 +516,7 @@ async function postConfirmation({
     const url = new URL('/sync/deploy/confirmation', hostport);
 
     try {
-        const res = await fetch(url, {
+        const res = await cliFetch(url, {
             method: 'POST',
             body: JSON.stringify(body),
             headers: new Headers({
@@ -403,11 +545,11 @@ async function postConfirmation({
 /**
  * Call Nango api to actually deploy
  */
-async function postDeploy({ hostport, body }: { hostport: string; body: PostDeploy['Body'] }): Promise<Result<string>> {
+async function postLegacyDeploy({ hostport, body }: { hostport: string; body: PostDeploy['Body'] }): Promise<Result<PostDeploy['Success']>> {
     const url = new URL('/sync/deploy', hostport);
 
     try {
-        const res = await fetch(url, {
+        const res = await cliFetch(url, {
             method: 'POST',
             body: JSON.stringify(body),
             headers: new Headers({
@@ -422,36 +564,103 @@ async function postDeploy({ hostport, body }: { hostport: string; body: PostDepl
             return Err(new Error(`Error deploying:\n${json.error.message} ${chalk.gray(`(${json.error.code})`)}`));
         }
 
-        if (json.length === 0) {
-            return Ok(`Successfully removed the syncs/actions.`);
-        }
-
-        const nameAndVersions = json.map((result) => `${result.name}@v${result.version}`);
-        return Ok(
-            `Successfully deployed the functions: \r\n${nameAndVersions
-                .map((row) => {
-                    return `- ${row}`;
-                })
-                .join('\r\n')}`
-        );
+        return Ok(json);
     } catch (err) {
         const errorMessage = getFetchError(err);
-        return Err(new Error(`Error deploying the functions:\n${errorMessage}`));
+        return Err(new Error(`Error deploying:\n${errorMessage}`));
     }
 }
 
-/**
- * Handle state, display plan and eventually ask for confirmation if destructive
- */
-async function handleConfirmation({
-    autoconfirm,
-    allowDestructive,
-    confirmation
+function formatFunctionsDeploymentError(error: ApiError<string>['error']): string {
+    const details = error.errors?.map((issue) => {
+        const path = 'path' in issue ? issue.path.join('.') : '';
+        return `- ${path ? `${path}: ` : ''}${issue.message}`;
+    });
+    return [`${error.message || 'Error'} ${chalk.gray(`(${error.code})`)}`, ...(details ?? [])].join('\n');
+}
+
+async function previewFunctionsDeployment({
+    hostport,
+    body
 }: {
-    autoconfirm: boolean;
-    allowDestructive: boolean;
-    confirmation: PostDeployConfirmation['Success'];
-}): Promise<Result<boolean>> {
+    hostport: string;
+    body: PostFunctionDeploymentBundlePreview['Body'];
+}): Promise<Result<PostFunctionDeploymentBundlePreview['Success']>> {
+    const url = new URL('/functions/deployments/bundle/preview', hostport);
+
+    try {
+        const res = await cliFetch(url, {
+            method: 'POST',
+            body: JSON.stringify(body),
+            headers: new Headers({
+                ...getCliHeaders(),
+                authorization: `Bearer ${process.env['NANGO_SECRET_KEY']}`,
+                'content-type': 'application/json'
+            })
+        });
+
+        const json = (await res.json()) as PostFunctionDeploymentBundlePreview['Reply'];
+        if ('error' in json) {
+            return Err(new Error(`Error checking functions state:\n${formatFunctionsDeploymentError(json.error)}`));
+        }
+
+        return Ok(json);
+    } catch (err) {
+        return Err(new Error(`Error checking functions state:\n${getFetchError(err)}`));
+    }
+}
+
+async function deployFunctions({
+    hostport,
+    body
+}: {
+    hostport: string;
+    body: PostFunctionDeploymentBundle['Body'];
+}): Promise<Result<PostFunctionDeploymentBundle['Success']>> {
+    const url = new URL('/functions/deployments/bundle', hostport);
+
+    try {
+        const res = await cliFetch(url, {
+            method: 'POST',
+            body: JSON.stringify(body),
+            headers: new Headers({
+                ...getCliHeaders(),
+                authorization: `Bearer ${process.env['NANGO_SECRET_KEY']}`,
+                'content-type': 'application/json'
+            })
+        });
+
+        const json = (await res.json()) as PostFunctionDeploymentBundle['Reply'];
+        if ('error' in json) {
+            return Err(new Error(`Error deploying functions:\n${formatFunctionsDeploymentError(json.error)}`));
+        }
+
+        return Ok(json);
+    } catch (err) {
+        return Err(new Error(`Error deploying functions:\n${getFetchError(err)}`));
+    }
+}
+
+function printDeploymentMessage(results: DeploymentResult[]): void {
+    const deployed = results.flatMap((result) => result.deployed);
+    const deleted = results.flatMap((result) => result.deleted);
+    const messages: string[] = [];
+    if (deployed.length > 0) {
+        messages.push(
+            `Successfully deployed: \r\n${deployed.map((func) => `- ${func.integrationId} → ${func.name}${func.version ? `@v${func.version}` : ''}`).join('\r\n')}`
+        );
+    }
+    if (deleted.length > 0) {
+        messages.push(`Successfully removed: \r\n${deleted.map((func) => `- ${func.integrationId} → ${func.name}`).join('\r\n')}`);
+    }
+    if (messages.length > 0) {
+        console.log(chalk.green(messages.join('\r\n')));
+    }
+}
+
+type RenderedConfirmation = { rows: ReturnType<typeof summaryMessageColumns>[]; requiresConfirmation: boolean };
+
+function renderLegacyConfirmation(confirmation: PostDeployConfirmation['Success']): RenderedConfirmation {
     const {
         newSyncs,
         updatedSyncs,
@@ -464,10 +673,18 @@ async function handleConfirmation({
         deletedOnEventScripts,
         deletedModels
     } = confirmation;
+    const scriptSummaries = [
+        { name: 'Actions', newItems: newActions, updatedItems: updatedActions, deleteItems: deletedActions },
+        { name: 'OnEvents', newItems: newOnEventScripts, updatedItems: updatedOnEventScripts, deleteItems: deletedOnEventScripts }
+    ];
+    const summaries = [{ name: 'Syncs', newItems: newSyncs, updatedItems: updatedSyncs, deleteItems: deletedSyncs }, ...scriptSummaries];
+    if (
+        deletedModels.length === 0 &&
+        summaries.every(({ newItems, updatedItems, deleteItems }) => newItems.length + updatedItems.length + deleteItems.length === 0)
+    ) {
+        return { rows: [], requiresConfirmation: false };
+    }
     let deletedSyncsConnectionsCount = 0;
-
-    console.log('');
-    console.log('', chalk.underline('Nango will perform this plan:'));
 
     // Syncs
     if (newSyncs.length > 0 || deletedSyncs.length > 0) {
@@ -504,27 +721,17 @@ async function handleConfirmation({
         console.log(columns);
     }
 
-    // Actions
-    if (newActions.length > 0 || deletedActions.length > 0) {
+    for (const { name, newItems, deleteItems } of scriptSummaries) {
+        if (newItems.length === 0 && deleteItems.length === 0) {
+            continue;
+        }
         console.log('');
-        console.log(shortSummaryMessage({ name: 'Actions', newItems: newActions, deleteItems: deletedActions }));
-        for (const action of newActions) {
-            console.log(` ${chalk.green('+')} ${action.providerConfigKey} → ${action.name}`);
+        console.log(shortSummaryMessage({ name, newItems, deleteItems }));
+        for (const item of newItems) {
+            console.log(` ${chalk.green('+')} ${item.providerConfigKey} → ${item.name}`);
         }
-        for (const action of deletedActions) {
-            console.log(` ${chalk.red('-')} ${action.providerConfigKey} → ${action.name}`);
-        }
-    }
-
-    // OnEvents
-    if (newOnEventScripts.length > 0 || deletedOnEventScripts.length > 0) {
-        console.log('');
-        console.log(shortSummaryMessage({ name: 'OnEvents', newItems: newOnEventScripts, deleteItems: deletedOnEventScripts }));
-        for (const onEvent of newOnEventScripts) {
-            console.log(` ${chalk.green('+')} ${onEvent.providerConfigKey} → ${onEvent.name}`);
-        }
-        for (const onEvent of deletedOnEventScripts) {
-            console.log(` ${chalk.red('-')} ${onEvent.providerConfigKey} → ${onEvent.name}`);
+        for (const item of deleteItems) {
+            console.log(` ${chalk.red('-')} ${item.providerConfigKey} → ${item.name}`);
         }
     }
 
@@ -537,78 +744,93 @@ async function handleConfirmation({
         );
     }
 
-    if (
-        newSyncs.length <= 0 &&
-        deletedSyncs.length <= 0 &&
-        newActions.length <= 0 &&
-        deletedActions.length <= 0 &&
-        newOnEventScripts.length <= 0 &&
-        deletedOnEventScripts.length <= 0 &&
-        deletedModels.length <= 0
-    ) {
+    return {
+        rows: summaries.map(summaryMessageColumns),
+        requiresConfirmation: deletedSyncsConnectionsCount > 0 || deletedModels.length > 0
+    };
+}
+
+function renderFunctionsConfirmation(confirmation: PostFunctionDeploymentBundlePreview['Success']): RenderedConfirmation {
+    const { created, updated, deleted } = confirmation;
+
+    if (created.length + updated.length + deleted.length === 0) {
+        return { rows: [], requiresConfirmation: false };
+    } else if (created.length > 0 || deleted.length > 0) {
         console.log('');
-        console.log(chalk.gray.italic('  Only updates'));
-    }
-
-    console.log('');
-    console.log('', chalk.underline('Summary'));
-    const columns = columnify(
-        [
-            summaryMessageColumns({ name: 'Syncs', newItems: newSyncs, updatedItems: updatedSyncs, deleteItems: deletedSyncs }),
-            summaryMessageColumns({ name: 'Actions', newItems: newActions, updatedItems: updatedActions, deleteItems: deletedActions }),
-            summaryMessageColumns({ name: 'OnEvents', newItems: newOnEventScripts, updatedItems: updatedOnEventScripts, deleteItems: deletedOnEventScripts })
-        ],
-        {
-            showHeaders: false,
-            minWidth: 18,
-            config: {
-                name: {
-                    dataTransform: (a) => {
-                        return `\u2063\u2063${a}`;
-                    }
-                }
-            }
+        console.log(shortSummaryMessage({ name: 'Functions', newItems: created, deleteItems: deleted }));
+        for (const func of created) {
+            console.log(` ${chalk.green('+')} ${func.integrationId} → ${func.name}`);
         }
-    );
-    console.log(columns);
+        for (const func of deleted) {
+            console.log(` ${chalk.red('-')} ${func.integrationId} → ${func.name}`);
+        }
+    }
+
+    return {
+        rows: [summaryMessageColumns({ name: 'Functions', newItems: created, updatedItems: updated, deleteItems: deleted })],
+        requiresConfirmation: deleted.length > 0
+    };
+}
+
+async function handleConfirmation({
+    autoconfirm,
+    allowDestructive,
+    confirmations,
+    interactive
+}: {
+    autoconfirm: boolean;
+    allowDestructive: boolean;
+    confirmations: DeploymentConfirmation[];
+    interactive: boolean;
+}): Promise<Result<boolean>> {
     console.log('');
-
-    const shouldConfirmDestructive = deletedSyncsConnectionsCount > 0 || deletedModels.length > 0;
-    if (!shouldConfirmDestructive) {
-        console.log(chalk.grey('No sync deleted with active connections, proceeding without confirmation'));
-
-        return Ok(true);
-    }
-
-    if (autoconfirm && !shouldConfirmDestructive) {
-        console.log(chalk.yellow('autoconfirm flag is on, proceeding without confirmation'));
-
-        return Ok(true);
-    } else if (autoconfirm && shouldConfirmDestructive && allowDestructive) {
-        console.log(chalk.yellow('allowDestructive flag is on, proceeding without confirmation'));
-
-        return Ok(true);
-    }
-
-    // Can't do anything here
-    if (isCI) {
+    console.log('', chalk.underline('Nango will perform this plan:'));
+    const summaries = confirmations.map((confirmation) =>
+        confirmation.kind === 'legacy' ? renderLegacyConfirmation(confirmation.value) : renderFunctionsConfirmation(confirmation.value)
+    );
+    const rows = summaries.flatMap((summary) => summary.rows);
+    if (rows.length > 0) {
+        console.log('');
+        console.log('', chalk.underline('Summary'));
         console.log(
-            chalk.red(
-                `Syncs/Actions were not deployed. Confirm the deploy by passing the --auto-confirm flag${shouldConfirmDestructive ? ' and --allow-destructive flag' : ''}. Exiting`
-            )
+            columnify(rows, {
+                showHeaders: false,
+                minWidth: 18,
+                config: { name: { dataTransform: (value) => `\u2063\u2063${value}` } }
+            })
         );
+        console.log('');
+    } else {
+        console.log('');
+        console.log(chalk.gray.italic('  No changes'));
+    }
+
+    if (!summaries.some((summary) => summary.requiresConfirmation)) {
+        if (rows.length > 0) {
+            console.log(chalk.grey('No destructive changes, proceeding without confirmation'));
+        }
+        return Ok(true);
+    }
+
+    if (autoconfirm && allowDestructive) {
+        console.log(chalk.yellow('allowDestructive flag is on, proceeding without confirmation'));
+        return Ok(true);
+    }
+
+    if (!interactive) {
+        console.log(chalk.red('Nothing was deployed. Confirm the deploy by passing the --auto-confirm and --allow-destructive flags. Exiting'));
         return Err('is_ci');
     }
 
     try {
         const wait = await promptly.confirm(`Are you sure you want to continue y/n?`);
         if (!wait) {
-            console.log(chalk.yellow('Deployed aborted. Exiting'));
+            console.log(chalk.yellow('Deploy aborted. Exiting'));
             return Err('not_confirmed');
         }
     } catch {
         console.log('');
-        console.log(chalk.yellow('Deployed aborted. Exiting'));
+        console.log(chalk.yellow('Deploy aborted. Exiting'));
         return Err('not_confirmed');
     }
 
@@ -623,7 +845,17 @@ function getFetchError(err: unknown): string {
           : 'Unknown error';
 }
 
-function summaryMessageColumns({ name, newItems, updatedItems, deleteItems }: { name: string; newItems: any[]; updatedItems: any[]; deleteItems: any[] }): any {
+function summaryMessageColumns({
+    name,
+    newItems,
+    updatedItems,
+    deleteItems
+}: {
+    name: string;
+    newItems: unknown[];
+    updatedItems: unknown[];
+    deleteItems: unknown[];
+}) {
     return {
         name: ` ↳ ${name}`,
         create: chalk.gray(`to create [ ${chalk.green(`${newItems.length}`)} ]`),
@@ -631,11 +863,6 @@ function summaryMessageColumns({ name, newItems, updatedItems, deleteItems }: { 
         delete: chalk.gray(`to delete [ ${chalk.red(`${deleteItems.length}`)} ]`)
     };
 }
-function shortSummaryMessage({ name, newItems, deleteItems }: { name: string; newItems: any[]; deleteItems: any[] }): string {
+function shortSummaryMessage({ name, newItems, deleteItems }: { name: string; newItems: unknown[]; deleteItems: unknown[] }): string {
     return ` [${name} ${chalk.green(`+${newItems.length}`)} ${chalk.red(`-${deleteItems.length}`)}]`;
-}
-
-function resolveDeploySource(): 'standalone' | 'repo' {
-    const val = process.env['NANGO_DEPLOY_SOURCE'];
-    return val === 'standalone' ? 'standalone' : 'repo';
 }

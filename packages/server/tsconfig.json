@@ -18,16 +18,28 @@
             "path": "../database"
         },
         {
+            "path": "../egress"
+        },
+        {
             "path": "../email"
         },
         {
             "path": "../fleet"
         },
         {
+            "path": "../hosted-telemetry"
+        },
+        {
+            "path": "../internal-auth"
+        },
+        {
             "path": "../keystore"
         },
         {
             "path": "../kms"
+        },
+        {
+            "path": "../license"
         },
         {
             "path": "../logs"
@@ -40,6 +52,9 @@
         },
         {
             "path": "../orchestrator"
+        },
+        {
+            "path": "../oauth-server"
         },
         {
             "path": "../records"

@@ -52,8 +52,15 @@ if (validator.errors) {
 const invalidInterpolation = /(?<!(\$|]))\{(?!\s*})/g;
 for (const [providerKey, provider] of Object.entries(providersJson)) {
     // Skip validation for 'sage-intacct' provider, we need this so that we can specify the element attribute
-    // Skip validation for 'semble', its token_params.query is a literal GraphQL mutation string
-    if (providerKey === 'sage-intacct' || providerKey === 'supabase-mcp' || providerKey === 'semble') {
+    // Skip validation for 'semble', 'monday-api-key', 'laylo' and 'enigma', their query/data fields are literal GraphQL bodies
+    if (
+        providerKey === 'sage-intacct' ||
+        providerKey === 'supabase-mcp' ||
+        providerKey === 'semble' ||
+        providerKey === 'monday-api-key' ||
+        providerKey === 'laylo' ||
+        providerKey === 'enigma'
+    ) {
         continue;
     }
 
@@ -70,8 +77,7 @@ console.log('✅ JSON schema valid');
 
 // Check if files exist
 console.log('Checking values...');
-const docsPath = path.join(__dirname, '../../../docs/integrations/all');
-const updatedDocsPath = path.join(__dirname, '../../../docs/api-integrations');
+const docsPath = path.join(__dirname, '../../../docs/api-integrations');
 const svgPath = path.join(__dirname, '../../../packages/webapp/public/images/template-logos');
 
 // store a global flag so we don't stop at first error
@@ -95,18 +101,24 @@ console.log('✅ All providers are valid');
 function validateProvider(providerKey: string, provider: ExtendedProvider) {
     const filename = provider.docs?.split('/').slice(-1)[0]; // filename could be different from providerConfigKey
     const mdx = path.join(docsPath, `${filename}.mdx`);
-    const updatedMdx = path.join(updatedDocsPath, `${filename}.mdx`);
     const svg = path.join(svgPath, `${providerKey}.svg`);
     const connectMdx = path.join(docsPath, `${providerKey}/connect.mdx`);
-    const updatedConnectMdx = path.join(updatedDocsPath, `${filename}/connect.mdx`);
+    const filenameConnectMdx = path.join(docsPath, `${filename}/connect.mdx`);
     let hasValidConnect = false;
     const headers = new Set<string>();
 
-    // Check if provider exists in docs/integrations/all folder
-    const providerFolder = path.join(docsPath, providerKey);
-    const providerExistsInDocs = fs.existsSync(providerFolder);
+    const providerExistsInDocs = fs.existsSync(path.join(docsPath, providerKey, 'connect.mdx'));
 
-    // Only validate docs and docs_connect if provider exists in docs folder
+    const aliasTarget = provider.alias ? (providersJson[provider.alias] as { nango_managed_app?: boolean } | undefined) : undefined;
+    if (aliasTarget?.nango_managed_app && !('nango_managed_app' in provider)) {
+        console.error(
+            chalk.red('error'),
+            chalk.blue(providerKey),
+            `is an alias of "${provider.alias}", which has "nango_managed_app: true". Set "nango_managed_app" explicitly: an alias needs its own Nango-managed app`
+        );
+        error = true;
+    }
+
     if (providerExistsInDocs && !['OAUTH1', 'OAUTH2', 'OAUTH2CC'].includes(provider.auth_mode)) {
         if (!provider.docs_connect) {
             console.error(chalk.red('error'), chalk.blue(providerKey), `does not have a "docs_connect" property defined`);
@@ -118,7 +130,7 @@ function validateProvider(providerKey: string, provider: ExtendedProvider) {
         }
     }
 
-    if (!fs.existsSync(mdx) && !fs.existsSync(updatedMdx)) {
+    if (!fs.existsSync(mdx)) {
         console.error(chalk.red('error'), chalk.blue(providerKey), `Documentation file not found`);
         console.error(`Expected file: ${mdx}`);
         error = true;
@@ -131,14 +143,14 @@ function validateProvider(providerKey: string, provider: ExtendedProvider) {
     let connectMdxPath: string | null = null;
     if (provider.docs_connect) {
         const connectMdxExists = fs.existsSync(connectMdx);
-        const updatedConnectMdxExists = fs.existsSync(updatedConnectMdx);
-        if (!connectMdxExists && !updatedConnectMdxExists) {
+        const filenameConnectMdxExists = fs.existsSync(filenameConnectMdx);
+        if (!connectMdxExists && !filenameConnectMdxExists) {
             console.error(chalk.red('error'), chalk.blue(providerKey), `Connect.mdx file not found`);
-            console.error(`Expected file: ${connectMdx} or ${updatedConnectMdx}`);
+            console.error(`Expected file: ${connectMdx} or ${filenameConnectMdx}`);
             error = true;
         } else {
             hasValidConnect = true;
-            connectMdxPath = connectMdxExists ? connectMdx : updatedConnectMdx;
+            connectMdxPath = connectMdxExists ? connectMdx : filenameConnectMdx;
             const content = fs.readFileSync(connectMdxPath).toString();
             const matched = content.matchAll(/^[#]+\sStep[a-zA-Z0-9:()._ -]+$/gim);
             for (const match of matched) {
@@ -159,14 +171,16 @@ function validateProvider(providerKey: string, provider: ExtendedProvider) {
     // Check if referenced connectionConfig keys exist in the connection_config property
     if (connectionConfigReferences.length > 0) {
         for (const reference of connectionConfigReferences) {
-            const defined = provider.connection_config && reference.key in provider.connection_config;
+            const defined =
+                (provider.connection_config && reference.key in provider.connection_config) ||
+                (provider.integration_config && reference.key in provider.integration_config);
             const inTokenResponseMetadata = provider.token_response_metadata?.includes(reference.key);
 
             if (!defined && !inTokenResponseMetadata) {
                 console.error(
                     chalk.red('error'),
                     chalk.blue(providerKey),
-                    `"${reference.path.join('" > "')}" use "connectionConfig.${reference.key}", but it's not defined in "connection_config"`
+                    `"${reference.path.join('" > "')}" use "connectionConfig.${reference.key}", but it's not defined in "connection_config" or "integration_config"`
                 );
                 error = true;
                 continue;
@@ -285,6 +299,14 @@ function validateProvider(providerKey: string, provider: ExtendedProvider) {
             chalk.red('error'),
             chalk.blue(providerKey),
             `"cannot contain both "proxy.verification" and "credentials_verification_script". Only one should be defined.`
+        );
+        error = true;
+    }
+    if (provider.token_request_auth_method === 'none' && 'authorization_method' in provider && provider.authorization_method) {
+        console.error(
+            chalk.red('error'),
+            chalk.blue(providerKey),
+            `cannot contain both "token_request_auth_method: none" and "authorization_method". A public client sends its client_id in the body.`
         );
         error = true;
     }

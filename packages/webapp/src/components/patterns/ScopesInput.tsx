@@ -1,7 +1,7 @@
 import { CornerDownLeft, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
-import { Badge, IconButton } from '@nangohq/design-system';
+import { Badge, CopyButton, IconButton, Tooltip, TooltipContent, TooltipTrigger } from '@nangohq/design-system';
 
 import { cn } from '@/utils/utils';
 import {
@@ -15,8 +15,6 @@ import {
     ComboboxList,
     ComboboxValue
 } from '../ui/Combobox.js';
-import { CopyButton } from '../ui/CopyButton.js';
-import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/Tooltip.js';
 
 interface ScopesInputProps {
     scopesString?: string | undefined;
@@ -128,17 +126,8 @@ export const ScopesInput: React.FC<ScopesInputProps> = ({
                     </span>
                 ))}
                 <div className="ml-auto flex items-center gap-1 shrink-0">
-                    {scopes.length > 0 && (
-                        <Tooltip>
-                            <TooltipTrigger asChild>
-                                <span>
-                                    <CopyButton text={scopes.join(',')} />
-                                </span>
-                            </TooltipTrigger>
-                            <TooltipContent side="top">Copy all</TooltipContent>
-                        </Tooltip>
-                    )}
-                    {isSharedCredentials ? <Badge>Nango provided</Badge> : null}
+                    {scopes.length > 0 && <CopyButton value={scopes.join(',')} label="Copy all" size="sm" />}
+                    {isSharedCredentials ? <Badge>Nango-managed</Badge> : null}
                 </div>
             </div>
         );
@@ -146,26 +135,6 @@ export const ScopesInput: React.FC<ScopesInputProps> = ({
 
     return (
         <div className="relative min-w-0">
-            {scopes.length > 0 && !loading && (
-                <div className="absolute -top-6 right-0 flex items-center gap-1">
-                    <Tooltip>
-                        <TooltipTrigger asChild>
-                            <span>
-                                <CopyButton text={scopes.join(',')} />
-                            </span>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">Copy all</TooltipContent>
-                    </Tooltip>
-                    <Tooltip>
-                        <TooltipTrigger asChild>
-                            <IconButton type="button" size="2xs" variant="ghost" label="Delete all scopes" onClick={() => void deleteAllScopes()}>
-                                <Trash2 />
-                            </IconButton>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">Delete all</TooltipContent>
-                    </Tooltip>
-                </div>
-            )}
             <Combobox
                 items={availableScopes ?? []}
                 multiple
@@ -193,11 +162,38 @@ export const ScopesInput: React.FC<ScopesInputProps> = ({
                         onFocus={() => hasAvailableScopesDropdown && setDropdownOpen(true)}
                     />
                     <div className="ml-auto flex items-center gap-1 shrink-0 pl-1">
+                        {scopes.length > 0 && !loading && (
+                            <>
+                                <CopyButton value={scopes.join(',')} label="Copy all" size="sm" />
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <IconButton
+                                            type="button"
+                                            size="sm"
+                                            variant="ghost"
+                                            label="Delete all scopes"
+                                            onMouseDown={(event) => {
+                                                // The chips container treats a press as focusing the input, which reopens suggestions.
+                                                event.preventDefault();
+                                                event.stopPropagation();
+                                            }}
+                                            onClick={(event) => {
+                                                event.stopPropagation();
+                                                void deleteAllScopes();
+                                            }}
+                                        >
+                                            <Trash2 />
+                                        </IconButton>
+                                    </TooltipTrigger>
+                                    <TooltipContent side="top">Delete all</TooltipContent>
+                                </Tooltip>
+                            </>
+                        )}
                         <Tooltip>
                             <TooltipTrigger asChild>
                                 <IconButton
                                     type="button"
-                                    size="2xs"
+                                    size="sm"
                                     variant="ghost"
                                     label="Add scope"
                                     loading={loading}

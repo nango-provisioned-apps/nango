@@ -29,6 +29,16 @@ export interface Task {
     readonly ownerKey: string | null;
 }
 
+export interface TaskDebounceOptions {
+    key: string;
+    ttlMs: number;
+}
+
+export interface CreatedTask {
+    task: Task;
+    debounced: boolean;
+}
+
 export type AtProps = SetOptional<Omit<TaskProps, 'scheduleId'>, 'retryKey'>;
 /** Like AtProps but starts immediately (no `startsAfter`). */
 export type ImmediateProps = Omit<AtProps, 'startsAfter'>;
@@ -36,7 +46,9 @@ export interface FromScheduleProps {
     scheduleName: string;
     extra: JsonObject;
 }
-export type ScheduleProps = Omit<Schedule, 'id' | 'createdAt' | 'updatedAt' | 'deletedAt' | 'nextExecutionAt'>;
+export type ScheduleProps = Omit<Schedule, 'id' | 'state' | 'createdAt' | 'updatedAt' | 'deletedAt' | 'nextExecutionAt'> & {
+    state: Exclude<ScheduleState, 'DELETED'>;
+};
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 const scheduleStates = ['PAUSED', 'STARTED', 'DELETED'] as const;

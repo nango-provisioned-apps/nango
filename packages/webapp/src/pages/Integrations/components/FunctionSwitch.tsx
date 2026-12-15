@@ -1,31 +1,25 @@
 import { Loader2 } from 'lucide-react';
 
-import { permissions } from '@nangohq/authz';
-
 import { PermissionGate } from '@/components/patterns/PermissionGate';
 import { Switch } from '@/components/ui/Switch';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import { usePermissions } from '@/hooks/usePermissions';
 import { useStore } from '@/store';
-import { useEnvironment } from '../../../hooks/useEnvironment.js';
 import { useFlowDisable, useFlowEnable, usePreBuiltDeployFlow } from '../../../hooks/useFlow.js';
 import { useToast } from '../../../hooks/useToast.js';
 import { APIError } from '../../../utils/api.js';
 
-import type { ApiError, ApiIntegration, DeployedNangoActionFunction, DeployedNangoSyncFunction } from '@nangohq/types';
+import type { ApiError, ApiIntegration, ListedNangoActionFunction, ListedNangoSyncFunction } from '@nangohq/types';
 
 export const FunctionSwitch: React.FC<{
-    flow: DeployedNangoSyncFunction | DeployedNangoActionFunction;
+    flow: ListedNangoSyncFunction | ListedNangoActionFunction;
     integration: ApiIntegration;
 }> = ({ flow, integration }) => {
     const { toast } = useToast();
     const env = useStore((state) => state.env);
-    const { data: environmentData, refetch: refetchEnv } = useEnvironment(env);
-    const plan = environmentData?.plan;
-    const environment = environmentData?.environmentAndAccount?.environment;
 
     const { can } = usePermissions();
-    const canWriteFlows = can(permissions.canWriteProdFlows) || !environment?.is_production;
+    const canWriteFlows = can('environment:syncs:update');
 
     const { confirm, DialogComponent } = useConfirmDialog();
 
@@ -89,12 +83,13 @@ export const FunctionSwitch: React.FC<{
                 await deployFlow(body);
             }
             toast({ title: `Enabled successfully`, variant: 'success' });
-            if (plan && plan.auto_idle && !plan.trial_end_at) {
-                void refetchEnv();
-            }
         } catch (err) {
             if (err instanceof APIError) {
                 const { code, message } = (err.json as ApiError<string>).error;
+                if (code === 'legacy_actions_deprecated') {
+                    toast({ title: 'Actions are deprecated and can no longer be enabled. Use tools instead.', variant: 'error' });
+                    return;
+                }
                 if (code === 'resource_capped' || code === 'plan_limit') {
                     toast({ title: message, variant: 'error' });
                     return;
@@ -137,8 +132,7 @@ export const FunctionSwitch: React.FC<{
                     <Switch
                         name="script"
                         checked={flow.enabled}
-                        className="cursor-pointer"
-                        disabled={loading || !allowed}
+                        disabled={loading || !allowed || flow.source === 'tools-catalog'}
                         onClick={(e) => {
                             e.preventDefault();
                             toggleSync();

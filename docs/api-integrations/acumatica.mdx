@@ -16,13 +16,13 @@ Connect to Acumatica with Nango and see data flow in 2 minutes. The Resource Own
     Go to [Connections](https://app.nango.dev/dev/connections) -> _Add Test Connection_. Enter your Instance URL, Client ID, Client Secret, Username, and Password, then save.
     </Step>
     <Step id="call-acumatica-api" title="Call the Acumatica API">
-    Make your first request (list customers). Replace the placeholders with your [secret key](https://app.nango.dev/dev/environment-settings), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
+    Make your first request (list customers). Replace the placeholders with your [Environment API key](/reference/backend/http-api/api-keys), [integration ID](https://app.nango.dev/dev/integrations), and [connection ID](https://app.nango.dev/dev/connections):
     <Tabs>
         <Tab title="cURL">
 
             ```bash
             curl "https://api.nango.dev/proxy/entity/Default/23.200.001/Customer" \
-              -H "Authorization: Bearer <NANGO-SECRET-KEY>" \
+              -H "Authorization: Bearer <NANGO-API-KEY>" \
               -H "Provider-Config-Key: <INTEGRATION-ID>" \
               -H "Connection-Id: <CONNECTION-ID>"
             ```
@@ -36,7 +36,7 @@ Connect to Acumatica with Nango and see data flow in 2 minutes. The Resource Own
         ```typescript
         import { Nango } from '@nangohq/node';
 
-        const nango = new Nango({ secretKey: '<NANGO-SECRET-KEY>' });
+        const nango = new Nango({ apiKey: '<NANGO-API-KEY>' });
 
         const res = await nango.get({
             endpoint: '/entity/Default/23.200.001/Customer',
@@ -49,13 +49,13 @@ Connect to Acumatica with Nango and see data flow in 2 minutes. The Resource Own
         </Tab>
 
     </Tabs>
-    Or fetch credentials with the [Node SDK](/reference/sdks/node#get-a-connection-with-credentials) or [API](/reference/api/connection/get).
+    Or fetch credentials with the [Node SDK](/reference/backend/backend-sdk/node#get-a-connection-with-credentials) or [API](/reference/backend/http-api/connections/get).
 
     ✅ You're connected! Check the [Logs](https://app.nango.dev/dev/logs) tab in Nango to inspect requests.
     </Step>
 
     <Step id="implement-in-app" title="Implement Nango in your app">
-        Follow our [Auth implementation guide](/guides/auth/auth-guide) to integrate Nango in your app.
+        Follow our [Auth implementation guide](/guides/auth/overview) to integrate Nango in your app.
 
         To obtain your own credentials, follow the setup guide linked below.
     </Step>
@@ -67,12 +67,14 @@ Nango maintained guides for common use cases.
 
 - [How to configure Acumatica credentials](/api-integrations/acumatica/connect)  
 Register a connected application in Acumatica ERP and obtain credentials to connect it to Nango
+- [How to set up webhooks with Acumatica on Nango](/api-integrations/acumatica/webhooks)  
+Receive Acumatica push notifications for a connection in your app
 
 Official docs: [Acumatica REST API docs](https://help.acumatica.com/Help?ScreenId=ShowWiki&pageid=d1dfed8d-cd39-4a19-bd7d-5a7b7c7d70cf)
 
-## 🧩 Pre-built syncs & actions for Acumatica
+## 🧩 Pre-built syncs & tools for Acumatica
 
-Enable them in your dashboard. Extend and customize to fit your needs.
+Explore Nango-provided tools in your dashboard. Extend and customize them to fit your needs.
 
 import PreBuiltUseCases from "/snippets/generated/acumatica/PreBuiltUseCases.mdx"
 
